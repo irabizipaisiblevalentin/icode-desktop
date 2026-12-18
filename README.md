@@ -1,32 +1,71 @@
-# iCode Desktop
+# iCode Desktop (reconstructed source)
 
-iCode is the AI coding agent as a desktop app. It works exactly like the terminal
-workflow — same engine, same sessions, same models — with a native window, a project
-picker, and a 21-day trial that gates itself on your machine.
+This folder is a **reconstructed/rebuildable source tree** for the iCode Electron desktop app, rebuilt from an extracted installer `app.asar` bundle. It is not the original authoring workspace; the renderer remains the original compiled bundle (assets unchanged) so the existing UI/UX stays intact.
 
-The installers on this repo's [latest release](../../releases/latest) are the same
-builds published on the [iCode website](https://icode-website-sand.vercel.app).
+## What this contains
 
-## Install
+- `out/main/index.js` — Electron main process (copied from extracted app, then patched).
+- `out/preload/index.cjs` — preload bridge (copied, then patched).
+- `out/renderer/` — original renderer bundle/assets (`index.html` + `assets/*`) kept intact.
+- `out/renderer/overlay.css` / `out/renderer/overlay.js` — new independent auth/billing gate overlay (no React dependency).
+- `scripts/repack-asar.sh` — repacks `out/` into `app.asar`.
+- `package.json` — package metadata/deps aligned with the extracted app.
 
-- **Windows**: run `iCode-Setup-<version>-<arch>.exe` (x64 or arm64).
-- **macOS**: open `iCode-<version>-<arch>.dmg` and drag iCode to Applications (Apple
-  Silicon or Intel). Unsigned: right-click the app → Open the first time.
-- **Linux / ChromeOS**: install `icode_<version>_<arch>.deb` with your package manager,
-  or run the AppImage (`chmod +x` first), or unpack the `tar.gz`.
+## New in-app auth/billing gate (no website activation)
 
-## License
+The desktop app now supports account-based activation using the iCode control backend:
 
-Every install runs a 21-day trial. After that, a passcode is required. Paid licenses
-automatically fall back to the OpenRouter free models router (owned by the iCode
-project) when Big Pickle hits its limit — no OpenRouter API key is ever needed from
-you. Trial users stay on Big Pickle and the other free models.
+- Sign up / sign in inside the app (no OTP).
+- Plan selection: **Free 3 weeks**, **500 RWF/week**, **2000 RWF/month**.
+- Paid methods: **MoMo** (phone number + PIN confirmation on phone) or **Card/Bank via NardoPay** checkout link.
+- The app polls billing status and unlocks automatically when payment is confirmed.
+- Card numbers are **not** collected in the desktop app; NardoPay uses an external checkout page.
 
-## Security note
+### Local session storage
 
-The installers embed the project owner's OpenRouter API key as the paid fallback
-router key. The key is readable by anyone who extracts the installer, so treat it as
-public. To rotate it, build a new release with a fresh key in
-`resources/fallback-key.txt` (gitignored) and re-publish.
+Account session is stored next to the legacy passcode state in the same state directory:
 
-This repository ships release binaries only. Source is not published here.
+- `account.json` — `{ token, user, entitlement }`
+- legacy `passcode.json` is still read/supported for compatibility
+
+State directory (same as original app):
+- Windows: `%LOCALAPPDATA%\icode`
+- macOS: `~/Library/Application Support/icode`
+- Linux: `$XDG_STATE_HOME/icode` or `~/.local/state/icode`
+
+## Environment variables
+
+- `ICODE_CONTROL_URL` — control backend base URL (default: `https://icode-s05p.onrender.com`)
+- `ICODE_OPENROUTER_API_KEY` — optional OpenRouter fallback key for the engine (existing behavior)
+- `ELECTRON_RENDERER_URL` — dev renderer URL (existing behavior)
+- `ICODE_DEBUG_PORT` — remote debugging port (existing behavior)
+- `ICODE_USER_DATA` — override Electron userData path (existing behavior)
+
+No secrets/API keys are stored in this repo.
+
+## Build / repackage
+
+This reconstructed tree is already in `out/` form (matching the installed app layout). To rebuild the `app.asar`:
+
+```bash
+npm run repack:asar
+# or
+bash ./scripts/repack-asar.sh
+```
+
+This uses `npx asar@3.2.0` to pack `out/` into `app.asar`.
+
+## Verification checks
+
+```bash
+npm run check
+```
+
+(Checks main/preload/overlay JS syntax.)
+
+## Notes / limitations
+
+- The renderer UI bundle (`out/renderer/assets/*`) is the original compiled/minified bundle and is intentionally unchanged.
+- The new gate is an overlay layered on top of the original renderer; original UI/UX remains underneath.
+- Legacy passcode/trial handlers remain in main/preload for admin/compatibility, but account entitlement is preferred when an account session exists.
+- Full Electron binary packaging (installer/exe/AppImage) is not reproduced here; this repo reconstructs the app source/asar contents.
