@@ -621,12 +621,12 @@ async function checkLicense() {
   }
   const stored = loadStored();
   if (!stored) {
-    return { state: "needs_account", message: "Sign in to iCode to continue.", passcode: false };
+    return { state: "needs_account", message: "Sign in to continue.", passcode: false };
   }
   if (stored.expires_at && new Date(stored.expires_at) < /* @__PURE__ */ new Date()) {
     return {
       state: "trial_expired",
-      message: "Your access period has ended. Pay 1,000 RWF to get a new Passcode.",
+      message: "Your access period has ended. Choose a plan to continue.",
       expiresAt: stored.expires_at,
       daysLeft: 0,
       passcode: stored.passcode !== "TRIAL"
@@ -663,7 +663,7 @@ async function checkLicense() {
   if (status.passcode_expired) {
     return {
       state: "trial_expired",
-      message: status.message ?? "Your access period has ended. Pay 1,000 RWF to get a new Passcode.",
+      message: status.message ?? "Your access period has ended. Choose a plan to continue.",
       expiresAt: status.expires_at ?? stored.expires_at,
       daysLeft: 0,
       passcode: stored.passcode !== "TRIAL"
@@ -672,7 +672,7 @@ async function checkLicense() {
   if (!status.ok || !status.passcode_valid) {
     return {
       state: "needs_passcode",
-      message: status.message ?? "Enter your iCode Passcode to continue.",
+      message: status.message ?? "Sign in to continue.",
       expiresAt: status.expires_at ?? stored.expires_at,
       daysLeft: daysUntil(status.expires_at ?? stored.expires_at),
       passcode: stored.passcode !== "TRIAL"
@@ -681,7 +681,7 @@ async function checkLicense() {
   if (status.expires_at && new Date(status.expires_at) < /* @__PURE__ */ new Date()) {
     return {
       state: "trial_expired",
-      message: "Your access period has ended. Pay 1,000 RWF to get a new Passcode.",
+      message: "Your access period has ended. Choose a plan to continue.",
       expiresAt: status.expires_at,
       daysLeft: 0,
       passcode: stored.passcode !== "TRIAL"
@@ -731,7 +731,7 @@ async function startTrial() {
   }
   return {
     state: "needs_passcode",
-    message: response.message || "Pay 1,000 RWF to get an iCode Passcode.",
+    message: response.message || "Choose a plan to activate iCode.",
     expiresAt: response.expires_at,
     daysLeft: 0,
     passcode: false
@@ -739,7 +739,7 @@ async function startTrial() {
 }
 async function activate(code) {
   const trimmed = code.trim().toUpperCase();
-  if (!trimmed) return { ok: false, message: "Enter the Passcode you received." };
+  if (!trimmed) return { ok: false, message: "Enter the code you received." };
   const response = await serverPost("/v1/passcode/validate", {
     code: trimmed,
     ...identity(),
@@ -751,7 +751,7 @@ async function activate(code) {
     return { ok: false, message: "Could not reach the iCode server. Check your internet connection and try again." };
   }
   if (!response.ok) {
-    return { ok: false, message: response.message || "That Passcode was not accepted." };
+    return { ok: false, message: response.message || "That code was not accepted." };
   }
   store({
     machine_id: getMachineId(),
@@ -760,10 +760,17 @@ async function activate(code) {
     expires_at: response.expires_at ?? null
   });
   const status = await checkLicense();
-  return { ok: true, message: "Passcode accepted. Welcome to iCode.", status };
+  return { ok: true, message: "Access activated. Welcome to iCode.", status };
 }
 async function openAccessPage() {
-  await shell.openExternal(`${CONTROL_URL}/access?machine=${encodeURIComponent(getMachineId())}`);
+  // Primary flow is now in-app account sign-in. Tell the renderer to open the auth gate.
+  try {
+    for (const win of BrowserWindow.getAllWindows()) {
+      try { win.webContents.send("license:open-auth"); } catch {}
+      try { win.webContents.executeJavaScript("window.__icodeOpenAuth && window.__icodeOpenAuth(); window.dispatchEvent(new CustomEvent('icode:open-auth'));", true).catch(() => {}); } catch {}
+    }
+  } catch {}
+  return { ok: true };
 }
 async function getStatus() {
   return serverPost("/v1/install/status", identity());
@@ -1028,6 +1035,17 @@ function createWindow() {
   window.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     return { action: "deny" };
+  });
+
+  // Always prompt in-app account auth (fixes dead "Sign in to iCode to continue" CTA).
+  window.webContents.on("did-finish-load", () => {
+    try { window.webContents.send("license:open-auth"); } catch {}
+    try {
+      window.webContents.executeJavaScript(`
+        try { window.__icodeOpenAuth && window.__icodeOpenAuth(); } catch(e) {}
+        try { window.dispatchEvent(new CustomEvent('icode:open-auth')); } catch(e) {}
+      `, true).catch(() => {});
+    } catch {}
   });
   window.webContents.on("will-navigate", (event, url) => {
     const devUrl2 = process.env.ELECTRON_RENDERER_URL;

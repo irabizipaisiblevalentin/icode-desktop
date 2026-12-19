@@ -1,5 +1,6 @@
 node_modules/
 .asar-stage/
 app.asar
+*-fixed.asar
 *.db
 *.log

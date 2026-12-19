@@ -1,4 +1,4 @@
-
+(() => {
   const api = window.icode;
   if (!api) return;
 
@@ -51,8 +51,14 @@
     el.classList.toggle('show', !!state.error);
   }
 
-  function show() { root.classList.add('show'); }
-  function hide() { root.classList.remove('show'); stopPolling(); }
+  let hidden = true;
+  function mount() {
+    if (!document.getElementById('icode-gate-root')) {
+      (document.body || document.documentElement).appendChild(root);
+    }
+  }
+  function show() { hidden = false; mount(); document.body.classList.add('icode-gate-open'); root.classList.add('show'); root.style.display = 'flex'; root.style.pointerEvents = 'auto'; }
+  function hide() { hidden = true; document.body.classList.remove('icode-gate-open'); root.classList.remove('show'); root.style.display = 'none'; stopPolling(); }
 
   function stopPolling() {
     if (state.pollTimer) {
@@ -64,6 +70,26 @@
   function escapeHtml(s) {
     return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
   }
+
+  function syncFormFromDom() {
+    try {
+      const name = $('#icode-name')?.value;
+      const username = $('#icode-username')?.value;
+      const phone = $('#icode-phone')?.value;
+      const email = $('#icode-email')?.value;
+      const password = $('#icode-password')?.value;
+      state.form = {
+        name: name ?? state.form.name ?? '',
+        username: username ?? state.form.username ?? '',
+        phone: phone ?? state.form.phone ?? '',
+        email: email ?? state.form.email ?? '',
+        password: password ?? state.form.password ?? '',
+      };
+      const mp = $('#icode-momo-phone')?.value;
+      if (mp != null) state.phone = mp;
+    } catch {}
+  }
+
 
   function isActiveEntitlement(ent) {
     if (!ent) return false;
@@ -137,8 +163,8 @@
       <div class="icode-gate-title">${isLogin ? 'Welcome back' : 'Create your account'}</div>
       <p class="icode-gate-sub">${isLogin ? 'Sign in to activate iCode on this device.' : 'Sign up to start using iCode. No OTP needed.'}</p>
       <div class="icode-gate-tabs">
-        <button class="icode-gate-tab ${isLogin ? 'active' : ''}" id="icode-tab-login" type="button">Sign in</button>
-        <button class="icode-gate-tab ${!isLogin ? 'active' : ''}" id="icode-tab-signup" type="button">Sign up</button>
+        <button class="icode-gate-tab ${isLogin ? 'active' : ''}" id="icode-tab-login" data-tab="login" type="button">Sign in</button>
+        <button class="icode-gate-tab ${!isLogin ? 'active' : ''}" id="icode-tab-signup" data-tab="signup" type="button">Sign up</button>
       </div>
       <form id="icode-auth-form" novalidate>
         ${!isLogin ? `
@@ -156,9 +182,26 @@
       </form>
       <div class="icode-gate-note">By continuing, you agree to use iCode under your account. Your access is tied to your account.</div>
     `;
-    $('#icode-tab-login').onclick = () => { syncFormFromDom(); state.mode = 'login'; setError(''); render(); };
-    $('#icode-tab-signup').onclick = () => { syncFormFromDom(); state.mode = 'signup'; setError(''); render(); };
-    $('#icode-auth-form').onsubmit = onAuthSubmit;
+    const bindTab = (id, mode) => {
+      const btn = $(id);
+      if (!btn) return;
+      const handler = (ev) => { try { ev.preventDefault(); ev.stopPropagation(); } catch {} syncFormFromDom(); state.mode = mode; setError(''); render(); };
+      btn.onclick = handler;
+      btn.addEventListener('click', handler);
+    };
+    bindTab('#icode-tab-login', 'login');
+    bindTab('#icode-tab-signup', 'signup');
+    const form = $('#icode-auth-form');
+    if (form) {
+      form.onsubmit = onAuthSubmit;
+      form.addEventListener('submit', onAuthSubmit);
+    }
+    const submit = $('#icode-auth-submit');
+    if (submit) submit.addEventListener('click', (ev) => {
+      // ensure click always triggers submit handler in stubborn webviews
+      const form = $('#icode-auth-form');
+      if (form && typeof form.requestSubmit === 'function') { ev.preventDefault(); form.requestSubmit(); }
+    });
   }
 
   function renderPlans() {
@@ -489,16 +532,42 @@
     }
   }
 
+  function workspaceLooksLocked() {
+    try {
+      const text = ((document.body && document.body.innerText) || '').toLowerCase();
+      return text.includes('sign in to continue') || text.includes('sign in to icode to continue');
+    } catch {
+      return false;
+    }
+  }
+
   async function activateAndEnter(message) {
     stopPolling();
     state.screen = 'success';
     state.loading = false;
     setError('');
     render();
-    // give backend/local state a moment; then let main app through
+    // Wait briefly so the success state is visible, then force the original
+    // React app to re-check the now-active account license and leave its
+    // license / sign-in screen.
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    try {
+      if (typeof window.__icodeRefreshLicense === 'function') {
+        await Promise.race([
+          Promise.resolve(window.__icodeRefreshLicense()),
+          new Promise((resolve) => setTimeout(resolve, 3000)),
+        ]);
+      }
+    } catch {}
+    hide();
+    // Fallback: if the original app is still on its old sign-in screen, reload
+    // once so it mounts again with the saved account session.
     setTimeout(() => {
-      hide();
-    }, 900);
+      if (workspaceLooksLocked()) {
+        try { sessionStorage.setItem('icode-workspace-resume', '1'); } catch {}
+        window.location.reload();
+      }
+    }, 400);
   }
 
   async function onLogout() {
@@ -521,55 +590,126 @@
     render();
   }
 
-  async function boot() {
-    document.body.appendChild(root);
+
+  function openAuthGate(mode) {
+    mount();
     show();
-    renderLoading();
-
-    try {
-      const me = await api.account.me();
-      if (me && me.ok && me.authenticated) {
-        state.user = me.user || null;
-        state.entitlement = me.entitlement || null;
-        if (isActiveEntitlement(state.entitlement)) {
-          hide();
-          return;
-        }
-        // logged in but not entitled
-        await loadPlans();
-        state.screen = 'plans';
-        render();
-        return;
-      }
-    } catch {
-      // fall through
-    }
-
-    // No account session: preserve legacy passcode/trial access if already valid.
-    try {
-      const lic = await api.license.check();
-      const st = String(lic?.state || '').toLowerCase();
-      if (st === 'ok' || st === 'trial') {
-        hide();
-        return;
-      }
-      // For legacy states that need passcode/offline/trial_expired, still show account-first gate.
-      // Account is the primary flow; legacy passcode remains available via old APIs for compatibility/admin.
-    } catch {
-      // ignore and show auth
-    }
-
-    // No session / no active legacy license
     state.screen = 'auth';
-    state.mode = 'login';
+    if (mode === 'signup' || mode === 'login') state.mode = mode;
+    if (!state.mode) state.mode = 'login';
+    setError('');
     render();
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot);
-  } else {
+  window.__icodeOpenAuth = () => openAuthGate('login');
+  window.__icodeOpenGate = openAuthGate;
+
+  // Safety net: old renderer CTA "Sign in to iCode to continue" can be dead.
+  // Capture clicks globally and open our real auth gate instead.
+  document.addEventListener('click', (e) => {
+    try {
+      const t = e.target;
+      if (!t || !t.closest) return;
+
+      // Auth tab buttons (Sign in / Sign up) - make them always work.
+      const tab = t.closest('#icode-tab-login, #icode-tab-signup, [data-tab="login"], [data-tab="signup"]');
+      if (tab) {
+        e.preventDefault();
+        e.stopPropagation();
+        const mode = (tab.getAttribute('data-tab') || tab.id || '').includes('signup') ? 'signup' : 'login';
+        syncFormFromDom();
+        state.mode = mode;
+        state.screen = 'auth';
+        setError('');
+        render();
+        return;
+      }
+
+      const el = t.closest('button, a, [role="button"], [data-action], div, span');
+      if (!el) return;
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (!text) return;
+      const isOldSignInCta =
+        text === 'sign in to icode to continue' ||
+        text === 'sign in to continue' ||
+        text === 'continue to sign in' ||
+        (text.includes('sign in') && text.includes('continue') && text.length < 120) ||
+        (text.includes('sign in') && text.includes('icode') && text.length < 120) ||
+        (text.includes('activate') && text.includes('icode') && text.length < 120);
+      if (isOldSignInCta) {
+        e.preventDefault();
+        e.stopPropagation();
+        openAuthGate('login');
+      }
+    } catch {}
+  }, true);
+
+  window.addEventListener('icode:open-auth', () => openAuthGate('login'));
+  try {
+    if (api && api.license && typeof api.license.onOpenAuth === 'function') {
+      api.license.onOpenAuth(() => openAuthGate('login'));
+    }
+  } catch {}
+
+  function maybeOpenAuthFromPage() {
+    try {
+      const text = ((document.body && document.body.innerText) || '').toLowerCase();
+      if (!text) return;
+      const hit = text.includes('sign in to icode to continue')
+        || (text.includes('sign in') && text.includes('continue'))
+        || (text.includes('sign in') && text.includes('icode') && text.includes('continue'));
+      if (hit) openAuthGate('login');
+    } catch {}
+  }
+  setInterval(() => { try { if (hidden) maybeOpenAuthFromPage(); } catch {} }, 500);
+  window.addEventListener('load', () => setTimeout(maybeOpenAuthFromPage, 100));
+  setTimeout(maybeOpenAuthFromPage, 100);
+  try { new MutationObserver(() => { try { if (hidden) maybeOpenAuthFromPage(); } catch {} }).observe(document.documentElement, {childList:true,subtree:true,characterData:true}); } catch {}
+
+  async function boot() {
+    let resuming = false;
+    try {
+      resuming = sessionStorage.getItem('icode-workspace-resume') === '1';
+      sessionStorage.removeItem('icode-workspace-resume');
+    } catch {}
+
+    if (!resuming) {
+      // Show auth immediately so buttons work even on slow/offline startup.
+      show();
+      state.screen = 'auth';
+      state.mode = state.mode || 'login';
+      render();
+    }
+
+    // 1) Already signed in?
+    try {
+      const me = await api.account.me();
+      if (me && me.ok && (me.authenticated || me.user)) {
+        state.user = me.user || null;
+        state.entitlement = me.entitlement || null;
+        await afterAuth();
+        return;
+      }
+    } catch {
+      // continue to auth
+    }
+
+    // Account sign-in is the primary flow. Do not hide for legacy access-only state.
+    show();
+    state.screen = 'auth';
+    state.mode = state.mode || 'login';
+    if (!state.loading) render();
+  }
+
+  function start() {
+    mount();
     boot();
   }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start);
+  } else {
+    // body may not exist yet at script parse time in some cases
+    if (document.body) start();
+    else document.addEventListener('DOMContentLoaded', start);
+  }
 })();
-{
-  "nam

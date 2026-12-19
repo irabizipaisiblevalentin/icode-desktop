@@ -7824,6 +7824,7 @@ function StoreProvider({ children }) {
       setCheckingLicense(false);
     }
   }, []);
+  try { window.__icodeRefreshLicense = refreshLicense; } catch {}
   const activateLicense = reactExports.useCallback(
     async (code) => {
       const result = await window.icode.license.activate(code);
@@ -7888,7 +7889,7 @@ function StoreProvider({ children }) {
     }
   }
   function applyProviders(list2, config) {
-    const paid = !!licenseRef.current?.passcode;
+    const paid = !!licenseRef.current?.account;
     const all = (list2.all ?? []).filter((provider) => paid || provider.id !== "openrouter");
     const listConnected = (list2.connected ?? []).filter((id) => paid || id !== "openrouter");
     setProviders(all);
@@ -8199,7 +8200,7 @@ function StoreProvider({ children }) {
     const key = `${sessionID}:${kind}:${text2.slice(0, 32)}`;
     if (handledLimitRef.current.has(key)) return;
     handledLimitRef.current.add(key);
-    const paid = !!licenseRef.current?.passcode;
+    const paid = !!licenseRef.current?.account;
     if (paid && fallbackKeyRef.current && connectedRef.current.includes("openrouter")) {
       const target = pickFallbackModel(providersRef.current, connectedRef.current);
       if (target) {
@@ -8708,8 +8709,8 @@ function Toasts() {
 const COPY = {
   trial: {
     title: "Big Pickle is at its limit",
-    body: "Today's free capacity for Big Pickle is used up. Nothing else changes — your trial keeps working and the limit resets tomorrow. You can pick one of the other free models in the meantime — or a Passcode switches you to the new free models router automatically.",
-    cta: "Get a Passcode — 1,000 RWF"
+    body: "Today's free capacity for Big Pickle is used up. Nothing else changes — your trial keeps working and the limit resets tomorrow. You can pick one of the other free models in the meantime — or a Account switches you to the new free models router automatically.",
+    cta: "Get a Account — a plan"
   },
   "paid-no-key": {
     title: "Big Pickle is at its limit",
@@ -13605,7 +13606,7 @@ function LicenseGate() {
   const [busy, setBusy] = reactExports.useState(false);
   const [error, setError] = reactExports.useState(null);
   const state = license?.state ?? "error";
-  const canEnterPasscode = state === "trial_expired" || state === "needs_passcode";
+  const canEnterAccount = state === "trial_expired" || state === "needs_account";
   const expired = state === "trial_expired";
   const blocked = state === "blocked";
   const offline = state === "offline" || state === "error";
@@ -13618,7 +13619,7 @@ function LicenseGate() {
       const result = await activateLicense(code);
       if (!result.ok) setError(result.message);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not activate your Passcode.");
+      setError(cause instanceof Error ? cause.message : "Could not activate your Account.");
     } finally {
       setBusy(false);
     }
@@ -13650,7 +13651,7 @@ function LicenseGate() {
         /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-4 max-w-md text-[13.5px] leading-relaxed text-[var(--color-muted)]", children: "iCode reads your project, writes code, runs commands and fixes mistakes — the same agent you know from the terminal, now in a friendly desktop app." }),
         /* @__PURE__ */ jsxRuntimeExports.jsx("ul", { className: "mt-8 space-y-3", children: [
           ["Trial included", "21 days free on this device — no card required."],
-          ["One Passcode", "Unlock iCode for 1,000 RWF when your trial ends."],
+          ["Your Account", "Choose a plan after your free trial ends."],
           ["Same engine", "Your terminal sessions and desktop stay in sync."]
         ].map(([title, body]) => /* @__PURE__ */ jsxRuntimeExports.jsxs("li", { className: "flex items-start gap-3", children: [
           /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full bg-[#7c6cff1f] text-[#b3a7ff]", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Sparkles, { size: 13 }) }),
@@ -13674,8 +13675,8 @@ function LicenseGate() {
             }
           ),
           /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { className: "text-[15px] font-semibold tracking-tight", children: expired ? "Your trial has ended" : blocked ? "Access unavailable" : offline ? "Can’t verify your access" : "Enter your Passcode" }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[11.5px] text-[var(--color-muted)]", children: expired ? "Unlock iCode to keep building." : blocked ? "This device can’t use iCode right now." : offline ? "Check your internet connection." : "Your Passcode was included with your purchase." })
+            /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { className: "text-[15px] font-semibold tracking-tight", children: expired ? "Your trial has ended" : blocked ? "Access unavailable" : offline ? "Can’t verify your access" : "Sign in to continue" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[11.5px] text-[var(--color-muted)]", children: expired ? "Unlock iCode to keep building." : blocked ? "This device can’t use iCode right now." : offline ? "Check your internet connection." : "Sign in or create an account to continue." })
           ] })
         ] }),
         /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mt-4 rounded-xl border border-[var(--color-line)] bg-black/20 p-3.5", children: [
@@ -13686,12 +13687,12 @@ function LicenseGate() {
             license?.expiresAt ? new Date(license.expiresAt).toLocaleDateString() : "recently"
           ] })
         ] }),
-        canEnterPasscode && /* @__PURE__ */ jsxRuntimeExports.jsxs("form", { onSubmit: submit, className: "mt-4 space-y-3", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { htmlFor: "passcode", className: "block text-[11.5px] font-medium uppercase tracking-wide text-[var(--color-faint)]", children: "Passcode" }),
+        canEnterAccount && /* @__PURE__ */ jsxRuntimeExports.jsxs("form", { onSubmit: submit, className: "mt-4 space-y-3", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { htmlFor: "account", className: "block text-[11.5px] font-medium uppercase tracking-wide text-[var(--color-faint)]", children: "Account" }),
           /* @__PURE__ */ jsxRuntimeExports.jsx(
             "input",
             {
-              id: "passcode",
+              id: "account",
               value: code,
               onChange: (event) => setCode(event.target.value.toUpperCase()),
               placeholder: "ICODE-XXXX-XXXX",
@@ -13720,14 +13721,14 @@ function LicenseGate() {
             ]
           }
         ),
-        (expired || canEnterPasscode) && /* @__PURE__ */ jsxRuntimeExports.jsxs(
+        (expired || canEnterAccount) && /* @__PURE__ */ jsxRuntimeExports.jsxs(
           "button",
           {
             type: "button",
             onClick: () => void openAccessPage(),
             className: "btn-ghost mt-2 w-full !text-[12.5px]",
             children: [
-              "Get a Passcode — 1,000 RWF",
+              "Get a Account — a plan",
               /* @__PURE__ */ jsxRuntimeExports.jsx(ArrowRight, { size: 14 })
             ]
           }
@@ -13906,14 +13907,14 @@ function Settings({ onClose }) {
                 }
               )
             ] }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-1.5 text-[11.5px] leading-relaxed text-[var(--color-muted)]", children: trial ? `You have ${license?.daysLeft ?? 0} ${license?.daysLeft === 1 ? "day" : "days"} left in your trial.` : license?.expiresAt ? `Your Passcode is active until ${new Date(license.expiresAt).toLocaleDateString()}.` : "Your Passcode is active on this device." }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-1.5 text-[11.5px] leading-relaxed text-[var(--color-muted)]", children: trial ? `You have ${license?.daysLeft ?? 0} ${license?.daysLeft === 1 ? "day" : "days"} left in your trial.` : license?.expiresAt ? `Your Account is active until ${new Date(license.expiresAt).toLocaleDateString()}.` : "Your Account is active on this device." }),
             /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mt-3 flex gap-2", children: [
               /* @__PURE__ */ jsxRuntimeExports.jsx(
                 "input",
                 {
                   value: code,
                   onChange: (event) => setCode(event.target.value.toUpperCase()),
-                  placeholder: "Enter a new Passcode",
+                  placeholder: "Enter a new Account",
                   spellCheck: false,
                   className: "field !py-2 font-mono !text-[12px] uppercase tracking-wider"
                 }
@@ -13936,7 +13937,7 @@ function Settings({ onClose }) {
             error && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-2 text-[11.5px] text-[var(--color-danger)]", children: error }),
             /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mt-3 flex items-center gap-2", children: [
               /* @__PURE__ */ jsxRuntimeExports.jsxs("button", { type: "button", onClick: () => void openAccessPage(), className: "btn-ghost !px-2 !py-1 !text-[11.5px]", children: [
-                "Get a Passcode",
+                "Get a Account",
                 /* @__PURE__ */ jsxRuntimeExports.jsx(ExternalLink, { size: 12 })
               ] }),
               /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-[var(--color-faint)]", children: "·" }),

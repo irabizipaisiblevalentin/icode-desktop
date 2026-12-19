@@ -1,4 +1,4 @@
- account/billing overlay - independent of React app */
+/* iCode account/billing overlay - independent of React app */
 :root {
   --icode-bg: #0a0a0c;
   --icode-surface: #141417;
@@ -132,4 +132,8 @@
 .icode-gate-user { font-size: 12px; color: var(--icode-muted); }
 .icode-divider { height:1px; background: var(--icode-border); margin: 16px 0; }
 .icode-small { font-size: 12px; color: var(--icode-muted); }
-(() => {
+
+
+/* Hide the original legacy activation screen while the account gate is visible. */
+body.icode-gate-open > #root { visibility: hidden !important; }
+body.icode-gate-open > #root * { pointer-events: none !important; }
