@@ -23,7 +23,7 @@
 
   const state = {
     mode: 'login', // login | signup
-    screen: 'loading', // loading | auth | plans | payment | waiting | success
+    screen: 'splash', // splash | auth | plans | payment | waiting | success
     loading: false,
     error: '',
     user: null,
@@ -37,6 +37,8 @@
     pollTimer: null,
     statusMessage: '',
     form: { name: '', username: '', phone: '', email: '', password: '' },
+    activateMode: false,
+    justActivatedUntil: 0,
   };
 
   function $(id) { return root.querySelector(id); }
@@ -52,13 +54,59 @@
   }
 
   let hidden = true;
+  function ensureSignoutFab() {
+    let b = document.getElementById('icode-signout-fab');
+    if (!b) {
+      b = document.createElement('button');
+      b.id = 'icode-signout-fab';
+      b.type = 'button';
+      b.textContent = 'Sign out';
+      b.addEventListener('click', () => { try { onLogout(); } catch(e){ console.warn(e); } });
+      (document.body || document.documentElement).appendChild(b);
+    }
+    return b;
+  }
+  function syncSignoutFab() {
+    const b = ensureSignoutFab();
+    const signedIn = !!(state && state.user && (state.user.email || state.user.username || state.user.name || state.user.id));
+    b.style.display = signedIn ? 'inline-flex' : 'none';
+    b.disabled = !!state.loading;
+    b.textContent = state.loading ? 'Signing out...' : 'Sign out';
+  }
+
   function mount() {
     if (!document.getElementById('icode-gate-root')) {
       (document.body || document.documentElement).appendChild(root);
     }
   }
-  function show() { hidden = false; mount(); document.body.classList.add('icode-gate-open'); root.classList.add('show'); root.style.display = 'flex'; root.style.pointerEvents = 'auto'; }
-  function hide() { hidden = true; document.body.classList.remove('icode-gate-open'); root.classList.remove('show'); root.style.display = 'none'; stopPolling(); }
+  function show() {
+    hidden = false;
+    mount();
+    document.body.classList.add('icode-gate-open');
+    const popup = !!(state.activateMode && state.user && isActiveEntitlement(state.entitlement));
+    document.body.classList.toggle('icode-gate-popup', popup);
+    if (popup) {
+      const r = document.getElementById('root'); if (r) { r.style.visibility = ''; r.style.pointerEvents = ''; }
+    }
+    root.classList.add('show');
+    root.style.display = 'flex';
+    root.style.pointerEvents = 'auto';
+  }
+  function revealRoot() {
+    try { document.body.classList.remove('icode-gate-open'); document.body.classList.remove('icode-gate-popup'); } catch {}
+    try {
+      const r = document.getElementById('root');
+      if (r) { r.style.display = ''; r.style.visibility = ''; r.style.pointerEvents = ''; r.removeAttribute('aria-hidden'); }
+    } catch {}
+  }
+
+  function hide() {
+    hidden = true;
+    revealRoot();
+    try { root.classList.remove('show'); root.style.display = 'none'; } catch {}
+    stopPolling();
+    syncSignoutFab();
+  }
 
   function stopPolling() {
     if (state.pollTimer) {
@@ -96,6 +144,14 @@
     if (ent.active === true) return true;
     const st = String(ent.state || ent.status || '').toLowerCase();
     return st === 'active' || st === 'trial' || st === 'ok';
+  }
+
+  function isPaidEntitlement(ent) {
+    if (!ent) return false;
+    if (ent.isPaid === true) return true;
+    const plan = (ent.plan && (ent.plan.id || ent.plan.code)) || ent.plan || ent.planId || '';
+    const st = String(ent.state || ent.status || '').toLowerCase();
+    return !!(ent.active && plan && String(plan) !== 'trial_3w') || st === 'active_paid' || st === 'paid';
   }
 
   function planCatalog() {
@@ -136,17 +192,34 @@
   function render() {
     setError(state.error);
     const u = state.user;
-    userEl().innerHTML = u ? `${escapeHtml(u.email || u.username || u.name || 'Signed in')} <button class="icode-gate-link" id="icode-logout-link" style="margin-left:8px;">Log out</button>` : '';
+    const showClose = !!(state.activateMode && u && isActiveEntitlement(state.entitlement));
+    userEl().innerHTML = (u || showClose) ? `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end;">${u ? `<span style="opacity:.85">${escapeHtml(u.email || u.username || u.name || 'Signed in')}</span>` : ''}${showClose ? '<button class="icode-gate-link" id="icode-close-link">Close</button>' : ''}${u ? '<button class="icode-gate-btn-secondary" id="icode-logout-link" style="padding:8px 12px;font-size:13px;">Sign out</button>' : ''}</div>` : '';
     const logout = $('#icode-logout-link');
     if (logout) logout.onclick = onLogout;
+    const close = $('#icode-close-link');
+    if (close) close.onclick = () => { if (isActiveEntitlement(state.entitlement)) hide(); };
+    syncSignoutFab();
 
     const s = state.screen;
+    if (s === 'splash') return renderSplash();
     if (s === 'loading') return renderLoading();
     if (s === 'auth') return renderAuth();
     if (s === 'plans') return renderPlans();
     if (s === 'payment') return renderPayment();
     if (s === 'waiting') return renderWaiting();
     if (s === 'success') return renderSuccess();
+  }
+
+  function renderSplash() {
+    screenEl().innerHTML = `
+      <div class="icode-splash">
+        <div class="icode-splash-glow"></div>
+        <img class="icode-splash-logo" src="${LOGO_SRC}" alt="iCode logo" />
+        <div class="icode-splash-wordmark">iCode</div>
+        <div class="icode-splash-tag">AI coding agent</div>
+        <div class="icode-splash-loader"><span></span><span></span><span></span></div>
+        <p class="icode-splash-sub">Preparing your workspace...</p>
+      </div>`;
   }
 
   function renderLoading() {
@@ -206,9 +279,19 @@
 
   function renderPlans() {
     const plans = state.plans.length ? state.plans : planCatalog();
+    const expired = !!(state.entitlement && !isActiveEntitlement(state.entitlement));
+    const active = isActiveEntitlement(state.entitlement);
+    const paid = isPaidEntitlement(state.entitlement);
+    const title = paid ? 'iCode is active' : (expired ? 'Activate iCode' : (active ? 'Upgrade iCode' : 'Choose a plan'));
+    const sub = paid
+      ? 'Your paid access is active. Continue to your workspace.'
+      : (expired ? 'Your access has ended. Activate iCode or continue the free trial to keep coding.' : (active ? 'Your free trial is active. You can upgrade now, or continue using iCode.' : 'Start free for 3 weeks, then pay only when you need more time.'));
     screenEl().innerHTML = `
-      <div class="icode-gate-title">Choose a plan</div>
-      <p class="icode-gate-sub">Pick how you want to use iCode. You can start free for 3 weeks.</p>
+      <div class="icode-gate-title">${escapeHtml(title)}</div>
+      <p class="icode-gate-sub">${escapeHtml(sub)}</p>
+      ${expired ? `<div class="icode-gate-note" style="margin-top:0;margin-bottom:12px;color:#f0d9a8;">${escapeHtml(state.entitlement?.message || 'Activate iCode or continue the free trial.')}</div>` : ''}
+      ${paid ? `<div class="icode-gate-note" style="margin-top:0;margin-bottom:12px;color:#b8f0c8;">Paid plan active. Big Pickle is default. If it reaches its limit, iCode switches to Nemotron 3 Nano Omni, then to the free models router.</div>
+      <div style="margin-top:10px;"><button class="icode-btn primary block" id="icode-continue-paid">Continue to iCode</button></div>` : ''}
       <div class="icode-plans" id="icode-plan-list">
         ${plans.map((p) => `
           <div class="icode-plan ${state.selectedPlan === p.id ? 'selected' : ''}" data-plan="${escapeHtml(p.id)}">
@@ -222,13 +305,18 @@
             </div>
           </div>`).join('')}
       </div>
-      <div class="icode-gate-actions">
+      ${paid ? '' : `<div class="icode-gate-actions">
         <button class="icode-btn primary block" id="icode-plan-continue" ${state.loading ? 'disabled' : ''}>${state.loading ? '<span class="icode-spinner"></span> Please wait...' : 'Continue'}</button>
       </div>
-      <div class="icode-gate-note">Payment happens securely. iCode never asks for your card number inside the app.</div>
+      ${active && !paid ? `<div class="icode-gate-actions" style="margin-top:8px;"><button class="icode-btn ghost block" id="icode-continue-trial">Continue to iCode (keep free trial)</button></div>` : ''}
+      <div class="icode-gate-note">Payment happens securely. iCode never asks for your card number inside the app.</div>`}
     `;
+    const cont = root.querySelector('#icode-continue-paid');
+    if (cont) cont.onclick = async () => { state.activateMode = false; state.justActivatedUntil = Date.now() + 15000; await activateAndEnter('Your iCode access is active.'); };
+    const contTrial = root.querySelector('#icode-continue-trial');
+    if (contTrial) contTrial.onclick = async () => { state.activateMode = false; state.justActivatedUntil = Date.now() + 15000; await activateAndEnter('Your iCode access is active.'); };
     root.querySelectorAll('[data-plan]').forEach((el) => {
-      el.onclick = () => { state.selectedPlan = el.getAttribute('data-plan'); setError(''); render(); };
+      el.onclick = () => { if (isPaidEntitlement(state.entitlement)) return; state.selectedPlan = el.getAttribute('data-plan'); setError(''); render(); };
     });
     $('#icode-plan-continue').onclick = onPlanContinue;
   }
@@ -344,21 +432,38 @@
   }
 
   async function afterAuth() {
-    // prefer entitlement from auth response; otherwise fetch
     let ent = state.entitlement;
     if (!ent) {
-      const me = await api.account.me();
-      if (me && me.ok && me.authenticated) {
-        state.user = me.user || state.user;
-        ent = me.entitlement || null;
-      }
+      try {
+        const me = await api.account.me();
+        if (me && me.ok && me.authenticated) {
+          state.user = me.user || state.user;
+          ent = me.entitlement || null;
+        }
+      } catch {}
     }
     state.entitlement = ent;
     if (isActiveEntitlement(ent)) {
-      return activateAndEnter('Your iCode access is active.');
+      // Paid/activated accounts should go straight to workspace.
+      if (isPaidEntitlement(ent) || !state.activateMode) {
+        state.activateMode = false;
+        return activateAndEnter('Your iCode access is active.');
+      }
+      // Active trial + user explicitly asked to activate/upgrade: show plans popup.
+      await loadPlans().catch(() => {});
+      if (state.selectedPlan === 'trial_3w') state.selectedPlan = 'week_500';
+      state.screen = 'plans';
+      state.activateMode = true;
+      show();
+      render();
+      return;
     }
     await loadPlans();
     state.screen = 'plans';
+    // inactive signed-in users must be blocked until they activate/trial.
+    state.activateMode = false;
+    document.body.classList.remove('icode-gate-popup');
+    show();
     render();
   }
 
@@ -543,14 +648,14 @@
 
   async function activateAndEnter(message) {
     stopPolling();
+    state.activateMode = false;
+    state.justActivatedUntil = Date.now() + 15000;
     state.screen = 'success';
+    state.statusMessage = message || '';
     state.loading = false;
     setError('');
     render();
-    // Wait briefly so the success state is visible, then force the original
-    // React app to re-check the now-active account license and leave its
-    // license / sign-in screen.
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await new Promise((resolve) => setTimeout(resolve, 500));
     try {
       if (typeof window.__icodeRefreshLicense === 'function') {
         await Promise.race([
@@ -558,16 +663,22 @@
           new Promise((resolve) => setTimeout(resolve, 3000)),
         ]);
       }
-    } catch {}
+    } catch (e) { console.warn('[icode-gate] refreshLicense failed', e); }
     hide();
-    // Fallback: if the original app is still on its old sign-in screen, reload
-    // once so it mounts again with the saved account session.
-    setTimeout(() => {
-      if (workspaceLooksLocked()) {
-        try { sessionStorage.setItem('icode-workspace-resume', '1'); } catch {}
-        window.location.reload();
-      }
-    }, 400);
+    try { document.body.classList.remove('icode-gate-open'); document.body.classList.remove('icode-gate-popup'); } catch {}
+    const r = document.getElementById('root'); if (r) { r.style.display = ''; r.style.visibility = ''; r.style.pointerEvents = ''; }
+    // Fallback if React stayed on license/boot view
+    setTimeout(async () => {
+      try { if (typeof window.__icodeRefreshLicense === 'function') await window.__icodeRefreshLicense(); } catch {}
+      try {
+        const r2 = document.getElementById('root');
+        if (r2) { r2.style.display = ''; r2.style.visibility = ''; r2.style.pointerEvents = ''; }
+        document.body.classList.remove('icode-gate-open'); document.body.classList.remove('icode-gate-popup');
+      } catch {}
+    }, 800);
+    setTimeout(async () => {
+      try { if (typeof window.__icodeRefreshLicense === 'function') await window.__icodeRefreshLicense(); } catch {}
+    }, 2500);
   }
 
   async function onLogout() {
@@ -576,6 +687,10 @@
     state.loading = true; render();
     try {
       await api.account.logout();
+    } catch {}
+    try { localStorage.removeItem('icode.account'); localStorage.removeItem('icode.deviceId'); localStorage.removeItem('icode.checkoutAt'); } catch {}
+    try {
+      if (window.__ICD_ACCOUNT__) window.__ICD_ACCOUNT__ = { ...window.__ICD_ACCOUNT__, account: null, deviceId: window.__ICD_ACCOUNT__?.deviceId || null };
     } catch {}
     state.user = null;
     state.entitlement = null;
@@ -586,23 +701,76 @@
     state.method = 'none';
     state.screen = 'auth';
     state.mode = 'login';
+    state.activateMode = false;
     state.loading = false;
+    show();
     render();
   }
 
 
-  function openAuthGate(mode) {
+  async function openAuthGate(mode) {
     mount();
+    const m = typeof mode === 'string' ? mode : (mode && mode.mode) || 'login';
+    state.activateMode = m === 'activate';
+
+    if (state.activateMode) {
+      show();
+      state.error = '';
+      // Resolve session if overlay state was reset.
+      if (!state.user) {
+        state.screen = 'loading';
+        render();
+        try {
+          const me = await api.account.me().catch(() => null);
+          if (me && me.ok && (me.authenticated || me.user)) {
+            state.user = me.user || null;
+            state.entitlement = me.entitlement || state.entitlement || null;
+          }
+        } catch {}
+      }
+      if (state.user) {
+        await loadPlans().catch(() => {});
+        if (!isActiveEntitlement(state.entitlement)) {
+          state.activateMode = false;
+          document.body.classList.remove('icode-gate-popup');
+          state.screen = 'plans';
+          show();
+          render();
+          return;
+        }
+        if (isPaidEntitlement(state.entitlement)) {
+          state.activateMode = false;
+          hide();
+          try { if (window.__icodeRefreshLicense) window.__icodeRefreshLicense(); } catch {}
+          return;
+        }
+        // Active trial: show upgrade plans popup.
+        state.activateMode = true;
+        if (state.selectedPlan === 'trial_3w') state.selectedPlan = 'week_500';
+        document.body.classList.add('icode-gate-popup');
+        state.screen = 'plans';
+        show();
+        render();
+        return;
+      }
+      // No session: sign in first, then afterAuth() will route to plans.
+      state.screen = 'auth';
+      state.mode = state.mode || 'login';
+      render();
+      return;
+    }
+
+    // Normal auth open
     show();
     state.screen = 'auth';
-    if (mode === 'signup' || mode === 'login') state.mode = mode;
+    if (m === 'signup' || m === 'login') state.mode = m;
     if (!state.mode) state.mode = 'login';
     setError('');
     render();
   }
 
-  window.__icodeOpenAuth = () => openAuthGate('login');
-  window.__icodeOpenGate = openAuthGate;
+  window.__icodeOpenAuth = (mode) => { void openAuthGate(mode || 'login'); };
+  window.__icodeOpenGate = (mode) => { void openAuthGate(mode); };
 
   // Safety net: old renderer CTA "Sign in to iCode to continue" can be dead.
   // Capture clicks globally and open our real auth gate instead.
@@ -629,36 +797,57 @@
       if (!el) return;
       const text = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
       if (!text) return;
+      if (t.closest && t.closest('#icode-gate-root')) return;
+
+      const isActivateCta =
+        text === 'activate icode' ||
+        text === 'activate icode / continue free trial' ||
+        text === 'activate icode or continue the free trial' ||
+        (text.includes('activate') && text.includes('icode') && text.length < 120) ||
+        (text.includes('continue') && text.includes('free trial') && text.length < 120);
+
       const isOldSignInCta =
         text === 'sign in to icode to continue' ||
         text === 'sign in to continue' ||
         text === 'continue to sign in' ||
         (text.includes('sign in') && text.includes('continue') && text.length < 120) ||
-        (text.includes('sign in') && text.includes('icode') && text.length < 120) ||
-        (text.includes('activate') && text.includes('icode') && text.length < 120);
+        (text.includes('sign in') && text.includes('icode') && text.length < 120);
+
+      if (isActivateCta) {
+        e.preventDefault();
+        e.stopPropagation();
+        void openAuthGate('activate');
+        return;
+      }
       if (isOldSignInCta) {
         e.preventDefault();
         e.stopPropagation();
-        openAuthGate('login');
+        void openAuthGate('login');
       }
     } catch {}
   }, true);
 
-  window.addEventListener('icode:open-auth', () => openAuthGate('login'));
+  window.addEventListener('icode:open-auth', (e) => { void openAuthGate(e?.detail?.mode || 'login'); });
   try {
     if (api && api.license && typeof api.license.onOpenAuth === 'function') {
-      api.license.onOpenAuth(() => openAuthGate('login'));
+      api.license.onOpenAuth((payload) => { void openAuthGate((payload && payload.mode) || 'login'); });
     }
   } catch {}
 
   function maybeOpenAuthFromPage() {
     try {
+      const gateVisible = !!(root && root.classList.contains('show') && root.style.display !== 'none');
+      if (gateVisible) return;
+      if (state.justActivatedUntil && Date.now() < state.justActivatedUntil) return;
+      // Don't harass active paid users with activation prompts.
+      if (isPaidEntitlement(state.entitlement)) return;
       const text = ((document.body && document.body.innerText) || '').toLowerCase();
       if (!text) return;
-      const hit = text.includes('sign in to icode to continue')
-        || (text.includes('sign in') && text.includes('continue'))
-        || (text.includes('sign in') && text.includes('icode') && text.includes('continue'));
-      if (hit) openAuthGate('login');
+      const activateHit = text.includes('activate icode') || (text.includes('continue the free trial') && text.includes('activate'));
+      const loginHit = text.includes('sign in to icode to continue')
+        || (text.includes('sign in') && text.includes('continue') && !text.includes('free trial'));
+      if (activateHit) { void openAuthGate('activate'); return; }
+      if (loginHit) { void openAuthGate('login'); }
     } catch {}
   }
   setInterval(() => { try { if (hidden) maybeOpenAuthFromPage(); } catch {} }, 500);
@@ -666,44 +855,66 @@
   setTimeout(maybeOpenAuthFromPage, 100);
   try { new MutationObserver(() => { try { if (hidden) maybeOpenAuthFromPage(); } catch {} }).observe(document.documentElement, {childList:true,subtree:true,characterData:true}); } catch {}
 
-  async function boot() {
+  async function boot(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    state.activateMode = o.mode === 'activate';
     let resuming = false;
     try {
       resuming = sessionStorage.getItem('icode-workspace-resume') === '1';
       sessionStorage.removeItem('icode-workspace-resume');
     } catch {}
 
-    if (!resuming) {
-      // Show auth immediately so buttons work even on slow/offline startup.
-      show();
-      state.screen = 'auth';
-      state.mode = state.mode || 'login';
-      render();
-    }
-
-    // 1) Already signed in?
     try {
-      const me = await api.account.me();
+      if (!resuming && !state.activateMode) {
+        show();
+        state.screen = 'splash';
+        state.mode = state.mode || 'login';
+        render();
+        await new Promise((r) => setTimeout(r, 900));
+      }
+
+      const me = await api.account.me().catch(() => null);
       if (me && me.ok && (me.authenticated || me.user)) {
         state.user = me.user || null;
         state.entitlement = me.entitlement || null;
         await afterAuth();
         return;
       }
-    } catch {
-      // continue to auth
+    } catch (err) {
+      console.warn('[icode-gate] boot failed', err);
     }
 
-    // Account sign-in is the primary flow. Do not hide for legacy access-only state.
     show();
     state.screen = 'auth';
     state.mode = state.mode || 'login';
-    if (!state.loading) render();
+    state.error = '';
+    render();
   }
 
   function start() {
     mount();
-    boot();
+    // watchdog: never leave user on a black screen
+    setInterval(() => {
+      try {
+        const gateVisible = !!(root && root.classList.contains('show') && root.style.display !== 'none');
+        const bodyLocked = document.body.classList.contains('icode-gate-open');
+        if (!gateVisible && bodyLocked) revealRoot();
+        if (!gateVisible) {
+          const r = document.getElementById('root');
+          if (r) {
+            const style = window.getComputedStyle(r);
+            if (style.visibility === 'hidden' || style.display === 'none') {
+              // only force reveal when there is no visible gate
+              revealRoot();
+            }
+          }
+        }
+      } catch {}
+    }, 800);
+    boot().catch((err) => {
+      console.warn('[icode-gate] boot crashed', err);
+      try { show(); state.screen='auth'; state.mode=state.mode||'login'; state.error=''; render(); } catch {}
+    });
   }
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', start);

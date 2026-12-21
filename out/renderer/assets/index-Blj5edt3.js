@@ -7721,6 +7721,9 @@ const FREE_FALLBACKS = [
   { providerID: "opencode", modelID: "deepseek-v4.1-flash-free" },
   { providerID: "opencode", modelID: "nemotron-3.5-lightning-free" }
 ];
+const NVIDIA_FALLBACKS = [
+  { providerID: "nvidia", modelID: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" }
+];
 function isLimitError(text2) {
   if (!text2) return false;
   return [
@@ -7741,13 +7744,39 @@ function isLimitError(text2) {
     /at (its|your) capacity/i
   ].some((pattern) => pattern.test(text2));
 }
+function pickNvidiaFallbackModel(providers, connected) {
+  for (const candidate of NVIDIA_FALLBACKS) {
+    const provider = providers.find((item) => item.id === candidate.providerID);
+    if (provider?.models?.[candidate.modelID]) return candidate;
+  }
+  const provider = providers.find((item) => item.id === "nvidia");
+  if (provider?.models) {
+    const ids = Object.keys(provider.models);
+    const preferred = ids.find((id) => id === "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning") || ids.find((id) => /nemotron-3-nano-omni/i.test(id));
+    if (preferred) return { providerID: "nvidia", modelID: preferred };
+  }
+  return null;
+}
 function pickFallbackModel(providers, connected) {
   for (const candidate of FREE_FALLBACKS) {
-    if (!connected.includes(candidate.providerID)) continue;
     const provider = providers.find((item) => item.id === candidate.providerID);
     if (provider?.models?.[candidate.modelID]) return candidate;
   }
   return null;
+}
+function canUsePaidFallback(lic) {
+  if (!lic) return false;
+  if (lic.canUseModelFallback === true || lic.isPaid === true) return true;
+  const plan = lic.plan?.id || lic.plan;
+  return !!(lic.account && lic.state === "ok" && plan && plan !== "trial_3w");
+}
+function isNvidiaNanoModel(model) {
+  if (!model) return false;
+  return model.providerID === "nvidia" && /nemotron-3-nano-omni/i.test(model.modelID || "");
+}
+function isFreeRouterModel(model) {
+  if (!model) return false;
+  return model.providerID === "openrouter" && (model.modelID === "openrouter/free" || model.modelID === "openrouter/auto");
 }
 function isLimitStatus(status) {
   if (!status || status.type !== "retry") return false;
@@ -7795,8 +7824,7 @@ function StoreProvider({ children }) {
   projectRef.current = project;
   sessionRef.current = activeSessionID;
   sendingRef.current = sending;
-  providersRef.current = providers;
-  connectedRef.current = connected;
+  // providersRef/connectedRef are managed by applyProviders (UI is filtered, refs keep full lists for paid fallback).
   licenseRef.current = license;
   const toast = reactExports.useCallback((text2, kind = "info") => {
     const id = ++toastCounter;
@@ -7836,8 +7864,21 @@ function StoreProvider({ children }) {
     },
     []
   );
-  const openAccessPage = reactExports.useCallback(async () => {
-    await window.icode.license.openAccessPage();
+  const openAccessPage = reactExports.useCallback(async (mode = "activate") => {
+    await window.icode.license.openAccessPage(mode);
+  }, []);
+  const openDefaultWorkspace = reactExports.useCallback(async () => {
+    try {
+      const picked = await window.icode.workspace.default();
+      if (!picked) return;
+      setProjects(await window.icode.projects.list());
+      setProject(picked);
+      setActiveSessionID(null);
+      setMessages([]);
+      setView("app");
+    } catch (error) {
+      report(error, "Could not open workspace");
+    }
   }, []);
   const loadProjects = reactExports.useCallback(async () => {
     setProjects(await window.icode.projects.list());
@@ -7853,7 +7894,7 @@ function StoreProvider({ children }) {
     void loadProjects();
     void refreshLicense();
     void window.icode.fallback.status().then((status) => {
-      fallbackKeyRef.current = status.keyConfigured;
+      fallbackKeyRef.current = !!(status && (status.keyConfigured || status.nvidiaConfigured));
     });
     void window.icode.server.wait().then(setServerInfo);
     const offStatus = window.icode.api.onStatus((info) => setServerInfo(info));
@@ -7889,38 +7930,63 @@ function StoreProvider({ children }) {
     }
   }
   function applyProviders(list2, config) {
-    const paid = !!licenseRef.current?.account;
-    const all = (list2.all ?? []).filter((provider) => paid || provider.id !== "openrouter");
-    const listConnected = (list2.connected ?? []).filter((id) => paid || id !== "openrouter");
-    setProviders(all);
-    setConnected(listConnected);
-    setDefaults(list2.default ?? {});
-    const configured = typeof config.model === "string" ? config.model : null;
-    if (configured && configured !== "icode/auto") {
-      const [providerID, ...rest] = configured.split("/");
-      const modelID = rest.join("/");
-      if (providerID && modelID && findModel(all, providerID, modelID)) {
-        setModelState({ providerID, modelID });
-        return;
+    const paid = canUsePaidFallback(licenseRef.current);
+    const rawAll = (list2.all ?? []);
+    // Keep full list in refs for automatic fallback (paid only).
+    providersRef.current = rawAll;
+    connectedRef.current = (list2.connected ?? []);
+
+    // UI: Trial/free => Big Pickle only. Paid/activated => Big Pickle + NVIDIA + OpenRouter free router (only real models).
+    let uiProviders = rawAll.map((provider) => {
+      if (provider.id === "opencode") {
+        const models = {};
+        for (const [id, m] of Object.entries(provider.models || {})) {
+          if (id === BIG_PICKLE.modelID) models[id] = m;
+        }
+        return { ...provider, models };
+      }
+      if (!paid) return { ...provider, models: {} };
+      if (provider.id === "openrouter") {
+        const allowed = new Set(["openrouter/free", "openrouter/auto"]);
+        const models = Object.fromEntries(Object.entries(provider.models || {}).filter(([id]) => allowed.has(id)));
+        return { ...provider, models };
+      }
+      if (provider.id === "nvidia") {
+        // Only expose Nemotron 3 Nano Omni (per product policy).
+        const models = {};
+        for (const [id, m] of Object.entries(provider.models || {})) {
+          if (/nemotron-3-nano-omni/i.test(id)) models[id] = m;
+        }
+        if (Object.keys(models).length === 0) {
+          for (const c of NVIDIA_FALLBACKS) models[c.modelID] = { id: c.modelID, name: "Nemotron 3 Nano Omni" };
+        }
+        return { ...provider, models };
+      }
+      return { ...provider, models: {} };
+    }).filter((provider) => Object.keys(provider.models || {}).length > 0);
+
+    if (!uiProviders.some((p) => p.id === BIG_PICKLE.providerID && p.models?.[BIG_PICKLE.modelID])) {
+      uiProviders = [{ id: BIG_PICKLE.providerID, name: "OpenCode", models: { [BIG_PICKLE.modelID]: { id: BIG_PICKLE.modelID, name: "Big Pickle" } } }, ...uiProviders];
+    }
+
+    // Ensure paid users still see fallback providers even if engine didn't list them (labels only; selection may fail if unconfigured)
+    if (paid) {
+      if (!uiProviders.some((p) => p.id === "nvidia")) {
+        uiProviders.push({ id: "nvidia", name: "NVIDIA", models: Object.fromEntries(NVIDIA_FALLBACKS.map((m) => [m.modelID, { id: m.modelID, name: "Nemotron 3 Nano Omni" }])) });
+      }
+      if (!uiProviders.some((p) => p.id === "openrouter")) {
+        uiProviders.push({ id: "openrouter", name: "OpenRouter (auto fallback)", models: { "openrouter/free": { id: "openrouter/free", name: "Free models router" } } });
       }
     }
-    if (listConnected.includes(BIG_PICKLE.providerID) && findModel(all, BIG_PICKLE.providerID, BIG_PICKLE.modelID)) {
-      setModelState({ providerID: BIG_PICKLE.providerID, modelID: BIG_PICKLE.modelID });
-      return;
-    }
-    const preferred = ["icode", ...listConnected].find(
-      (id) => listConnected.includes(id) && list2.default?.[id]
-    );
-    if (preferred && list2.default?.[preferred]) {
-      setModelState({ providerID: preferred, modelID: list2.default[preferred] });
-      return;
-    }
-    const firstConnected = listConnected[0];
-    if (firstConnected) {
-      const provider = all.find((item) => item.id === firstConnected);
-      const firstModel = provider ? Object.keys(provider.models)[0] : void 0;
-      if (firstModel) setModelState({ providerID: firstConnected, modelID: firstModel });
-    }
+
+    const connectedUi = [BIG_PICKLE.providerID];
+    if (paid) { for (const p of uiProviders) connectedUi.push(p.id); }
+    setProviders(uiProviders);
+    setConnected(Array.from(new Set(connectedUi)));
+    setDefaults(list2.default ?? {});
+
+    // Always default to Big Pickle.
+    setModelState({ providerID: BIG_PICKLE.providerID, modelID: BIG_PICKLE.modelID });
   }
   function findModel(list2, providerID, modelID) {
     return list2.some((provider) => provider.id === providerID && provider.models[modelID]);
@@ -8159,58 +8225,77 @@ function StoreProvider({ children }) {
     }, 2500);
     return () => window.clearInterval(timer);
   }, [sending, project?.path, serverInfo.ready]);
-  function runFallbackModel(fromRetry, target) {
+  function runFallbackModel(fromRetry, target, label) {
     const directory = projectRef.current?.path;
     const last = lastPromptRef.current;
-    if (!directory || !last || last.sessionID !== sessionRef.current) return;
+    if (!directory || !last || last.sessionID !== sessionRef.current) return false;
     void (async () => {
       if (fromRetry) {
-        try {
-          await server.abort(last.sessionID, directory);
-        } catch {
-        }
+        try { await server.abort(last.sessionID, directory); } catch {}
         await new Promise((resolve) => setTimeout(resolve, 600));
       }
       setModelState(target);
       lastPromptRef.current = { ...last, model: target };
-      toast("Big Pickle reached its limit — switching to the free models router…");
+      toast(label || "Big Pickle reached its limit — switching to Nemotron 3 Nano Omni…");
       try {
         await server.promptAsync(last.sessionID, directory, {
           parts: [{ type: "text", text: last.text }],
           agent,
           model: { providerID: target.providerID, modelID: target.modelID }
         });
-        toast("Now running on the free models router while Big Pickle recovers", "success");
+        toast(`Now running on ${target.providerID}/${target.modelID}`, "success");
       } catch (error) {
-        report(error, "Could not switch to the free models router");
+        report(error, "Could not switch model automatically");
       }
     })();
+    return true;
   }
   function considerLimitFallback(kind, payload, sessionID, assistant) {
     const text2 = kind === "text" ? typeof payload === "string" ? payload : null : typeof payload === "object" && payload.type === "retry" ? payload.message : null;
     if (!text2 || !isLimitError(text2)) return;
     const lastPrompt = lastPromptRef.current;
+    const active = lastPrompt?.sessionID === sessionID ? lastPrompt.model : null;
+    const activeIsBigPickle = !!(active && active.providerID === BIG_PICKLE.providerID && active.modelID === BIG_PICKLE.modelID);
+    const activeIsNano = isNvidiaNanoModel(active);
     if (kind === "status" && sessionID && lastPrompt?.sessionID === sessionID) {
-      const active = lastPrompt.model;
-      if (active && (active.providerID !== BIG_PICKLE.providerID || active.modelID !== BIG_PICKLE.modelID)) return;
+      if (active && !activeIsBigPickle && !activeIsNano) return;
     }
     if (kind === "status" && !isLimitStatus(typeof payload === "string" ? null : payload)) return;
     if (!sessionID || sessionID !== sessionRef.current) return;
-    if (assistant && (assistant.providerID !== BIG_PICKLE.providerID || assistant.modelID !== BIG_PICKLE.modelID)) return;
-    const key = `${sessionID}:${kind}:${text2.slice(0, 32)}`;
-    if (handledLimitRef.current.has(key)) return;
-    handledLimitRef.current.add(key);
-    const paid = !!licenseRef.current?.account;
-    if (paid && fallbackKeyRef.current && connectedRef.current.includes("openrouter")) {
+    if (assistant) {
+      const aBig = assistant.providerID === BIG_PICKLE.providerID && assistant.modelID === BIG_PICKLE.modelID;
+      const aNano = isNvidiaNanoModel(assistant);
+      if (!aBig && !aNano) return;
+    }
+    const last = lastPromptRef.current;
+    if (!last || last.sessionID !== sessionID) return;
+    const lastIsBigPickle = last.model.providerID === BIG_PICKLE.providerID && last.model.modelID === BIG_PICKLE.modelID;
+    const lastIsNano = isNvidiaNanoModel(last.model);
+    if (!lastIsBigPickle && !lastIsNano) return;
+    const attempted = fallbackAttemptedRef.current;
+    if (attempted === sessionID + ":router") return;
+    if (attempted === sessionID + ":nano" && !lastIsNano) return;
+    const lic = licenseRef.current;
+    const paid = canUsePaidFallback(lic);
+    if (paid) {
+      if (lastIsBigPickle) {
+        const nvidiaTarget = pickNvidiaFallbackModel(providersRef.current, connectedRef.current);
+        if (nvidiaTarget) {
+          fallbackAttemptedRef.current = sessionID + ":nano";
+          runFallbackModel(kind === "status", nvidiaTarget, "Big Pickle reached its limit — switching to Nemotron 3 Nano Omni…");
+          return;
+        }
+      }
       const target = pickFallbackModel(providersRef.current, connectedRef.current);
       if (target) {
-        runFallbackModel(kind === "status", target);
+        fallbackAttemptedRef.current = sessionID + ":router";
+        runFallbackModel(kind === "status", target, lastIsNano ? "Nemotron 3 Nano Omni reached its limit — switching to the free models router…" : "Big Pickle reached its limit — switching to the free models router…");
         return;
       }
       setLimitNotice({ kind: "fallback-unavailable" });
       return;
     }
-    setLimitNotice({ kind: paid ? "paid-no-key" : "trial" });
+    setLimitNotice({ kind: "trial" });
   }
   function handleEvent(event) {
     const properties = event.properties ?? {};
@@ -8387,6 +8472,7 @@ function StoreProvider({ children }) {
     project,
     pickProject,
     openProject,
+    openDefaultWorkspace,
     removeProject,
     closeProject,
     sessions,
@@ -8709,18 +8795,18 @@ function Toasts() {
 const COPY = {
   trial: {
     title: "Big Pickle is at its limit",
-    body: "Today's free capacity for Big Pickle is used up. Nothing else changes — your trial keeps working and the limit resets tomorrow. You can pick one of the other free models in the meantime — or a Account switches you to the new free models router automatically.",
-    cta: "Get a Account — a plan"
+    body: "You're on the free trial, so Big Pickle is the only model for now. Activate iCode or continue the free trial to keep using iCode.",
+    cta: "Activate iCode / Continue free trial"
   },
   "paid-no-key": {
     title: "Big Pickle is at its limit",
-    body: "Automatic fallback is not configured on this device yet. Please come back in a little while — or contact the iCode team if this keeps happening.",
-    cta: null
+    body: "Automatic fallback is not configured on this device yet. Please contact support.",
+    cta: "Activate iCode"
   },
   "fallback-unavailable": {
     title: "Big Pickle is at its limit",
-    body: "The free models router is not reachable right now. Your message was not lost — try sending it again in a moment.",
-    cta: null
+    body: "No fallback model was available right now. Please try again in a moment.",
+    cta: "Activate iCode"
   }
 };
 function LimitNotice() {
@@ -8775,7 +8861,7 @@ function LimitNotice() {
               type: "button",
               onClick: () => {
                 dismissLimitNotice();
-                void openAccessPage();
+                void openAccessPage("activate");
               },
               className: "btn-ghost w-full !text-[12px]",
               children: [
@@ -13601,43 +13687,23 @@ function Chat() {
   ] });
 }
 function LicenseGate() {
-  const { license, activateLicense, openAccessPage, refreshLicense, checkingLicense } = useStore();
-  const [code, setCode] = reactExports.useState("");
-  const [busy, setBusy] = reactExports.useState(false);
-  const [error, setError] = reactExports.useState(null);
+  const { license, openAccessPage, refreshLicense, checkingLicense } = useStore();
   const state = license?.state ?? "error";
-  const canEnterAccount = state === "trial_expired" || state === "needs_account";
-  const expired = state === "trial_expired";
+  const expired = state === "trial_expired" || state === "needs_plan";
   const blocked = state === "blocked";
   const offline = state === "offline" || state === "error";
-  async function submit(event) {
-    event.preventDefault();
-    if (!code.trim() || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await activateLicense(code);
-      if (!result.ok) setError(result.message);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not activate your Account.");
-    } finally {
-      setBusy(false);
-    }
-  }
+  const title = expired ? "Activate iCode" : blocked ? "Access unavailable" : offline ? "Can’t verify your access" : "Sign in to continue";
+  const body = expired
+    ? "Your access has ended. Activate iCode or continue the free trial to keep coding."
+    : blocked
+      ? (license?.message || "This device can’t use iCode right now.")
+      : offline
+        ? "Check your internet connection, then try again."
+        : "Sign in or create an account to use iCode.";
   return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "relative grid h-full place-items-center overflow-y-auto px-6 py-10", children: [
     /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "pointer-events-none absolute inset-0 overflow-hidden", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "absolute -top-56 left-1/2 h-[640px] w-[900px] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,#7c6cff2e,transparent)] blur-2xl" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "absolute -bottom-64 right-[-10%] h-[520px] w-[620px] rounded-full bg-[radial-gradient(closest-side,#37d3c01f,transparent)] blur-3xl" }),
-      /* @__PURE__ */ jsxRuntimeExports.jsx(
-        "div",
-        {
-          className: "absolute inset-0 opacity-[0.035]",
-          style: {
-            backgroundImage: "linear-gradient(#fff 1px, transparent 1px), linear-gradient(90deg, #fff 1px, transparent 1px)",
-            backgroundSize: "44px 44px"
-          }
-        }
-      )
+      /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "absolute -bottom-64 right-[-10%] h-[520px] w-[620px] rounded-full bg-[radial-gradient(closest-side,#37d3c01f,transparent)] blur-3xl" })
     ] }),
     /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "relative grid w-full max-w-[940px] gap-10 lg:grid-cols-[1.05fr_1fr] lg:items-center", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "rise hidden lg:block", children: [
@@ -13648,106 +13714,49 @@ function LicenseGate() {
           /* @__PURE__ */ jsxRuntimeExports.jsx("br", {}),
           /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "bg-[linear-gradient(100deg,#b3a7ff,#7c6cff_45%,#37d3c0)] bg-clip-text text-transparent", children: "describing it." })
         ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-4 max-w-md text-[13.5px] leading-relaxed text-[var(--color-muted)]", children: "iCode reads your project, writes code, runs commands and fixes mistakes — the same agent you know from the terminal, now in a friendly desktop app." }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-4 max-w-md text-[13.5px] leading-relaxed text-[var(--color-muted)]", children: "iCode reads your project, writes code, runs commands and fixes mistakes." }),
         /* @__PURE__ */ jsxRuntimeExports.jsx("ul", { className: "mt-8 space-y-3", children: [
-          ["Trial included", "21 days free on this device — no card required."],
-          ["Your Account", "Choose a plan after your free trial ends."],
-          ["Same engine", "Your terminal sessions and desktop stay in sync."]
-        ].map(([title, body]) => /* @__PURE__ */ jsxRuntimeExports.jsxs("li", { className: "flex items-start gap-3", children: [
+          ["Free trial", "Start with 3 weeks free. No OTP, no manual codes."],
+          ["Your plan", "When access ends, activate iCode or continue the free trial."],
+          ["Same engine", "Your local projects and agent workspace stay in sync."]
+        ].map(([title2, body2]) => /* @__PURE__ */ jsxRuntimeExports.jsxs("li", { className: "flex items-start gap-3", children: [
           /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "mt-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full bg-[#7c6cff1f] text-[#b3a7ff]", children: /* @__PURE__ */ jsxRuntimeExports.jsx(Sparkles, { size: 13 }) }),
           /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[12.5px] font-medium text-[var(--color-ink)]", children: title }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[12px] text-[var(--color-muted)]", children: body })
+            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[12.5px] font-medium text-[var(--color-ink)]", children: title2 }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[12px] text-[var(--color-muted)]", children: body2 })
           ] })
-        ] }, title)) })
+        ] }, title2)) })
       ] }),
       /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "rise card w-full p-6 shadow-[0_30px_80px_-40px_#000] sm:p-7", children: [
         /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "flex items-center gap-2.5", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "span",
-            {
-              className: "grid h-9 w-9 place-items-center rounded-xl",
-              style: {
-                background: expired ? "#ffbe5520" : blocked ? "#ff626220" : offline ? "#9a9aa820" : "#37d3c020",
-                color: expired ? "var(--color-warn)" : blocked ? "var(--color-danger)" : offline ? "var(--color-muted)" : "var(--color-accent-2)"
-              },
-              children: blocked ? /* @__PURE__ */ jsxRuntimeExports.jsx(ShieldCheck, { size: 17 }) : /* @__PURE__ */ jsxRuntimeExports.jsx(KeyRound, { size: 17 })
-            }
-          ),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "grid h-9 w-9 place-items-center rounded-xl bg-[#7c6cff1f] text-[#b3a7ff]", children: /* @__PURE__ */ jsxRuntimeExports.jsx(KeyRound, { size: 17 }) }),
           /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { className: "text-[15px] font-semibold tracking-tight", children: expired ? "Your trial has ended" : blocked ? "Access unavailable" : offline ? "Can’t verify your access" : "Sign in to continue" }),
-            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[11.5px] text-[var(--color-muted)]", children: expired ? "Unlock iCode to keep building." : blocked ? "This device can’t use iCode right now." : offline ? "Check your internet connection." : "Sign in or create an account to continue." })
+            /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { className: "text-[15px] font-semibold tracking-tight", children: title }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[11.5px] text-[var(--color-muted)]", children: body })
           ] })
         ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mt-4 rounded-xl border border-[var(--color-line)] bg-black/20 p-3.5", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[12px] leading-relaxed text-[var(--color-muted)]", children: license?.message ?? "We couldn’t read your license. Try again." }),
-          expired && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mt-2 flex items-center gap-2 text-[11.5px] text-[var(--color-warn)]", children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "h-1.5 w-1.5 rounded-full bg-[var(--color-warn)]" }),
-            "Access ended ",
-            license?.expiresAt ? new Date(license.expiresAt).toLocaleDateString() : "recently"
+        /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "mt-4 rounded-xl border border-[var(--color-line)] bg-black/20 p-3.5", children: /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[12px] leading-relaxed text-[var(--color-muted)]", children: license?.message ?? "Sign in to iCode to continue." }) }),
+        !blocked && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mt-4 space-y-2", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("button", { type: "button", onClick: () => void openAccessPage(expired ? "activate" : "login"), className: "btn-primary w-full", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx(ArrowRight, { size: 15 }),
+            expired ? "Activate iCode / Continue free trial" : "Sign in / Create account"
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("button", { type: "button", onClick: () => void refreshLicense(), disabled: checkingLicense, className: "btn-outline w-full", children: [
+            checkingLicense ? /* @__PURE__ */ jsxRuntimeExports.jsx(LoaderCircle, { size: 15, className: "animate-spin" }) : /* @__PURE__ */ jsxRuntimeExports.jsx(RotateCcw, { size: 15 }),
+            checkingLicense ? "Checking…" : "I already activated"
           ] })
         ] }),
-        canEnterAccount && /* @__PURE__ */ jsxRuntimeExports.jsxs("form", { onSubmit: submit, className: "mt-4 space-y-3", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("label", { htmlFor: "account", className: "block text-[11.5px] font-medium uppercase tracking-wide text-[var(--color-faint)]", children: "Account" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx(
-            "input",
-            {
-              id: "account",
-              value: code,
-              onChange: (event) => setCode(event.target.value.toUpperCase()),
-              placeholder: "ICODE-XXXX-XXXX",
-              autoComplete: "off",
-              spellCheck: false,
-              autoFocus: true,
-              className: "field font-mono !text-[15px] uppercase tracking-[0.18em]"
-            }
-          ),
-          error && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "rounded-lg border border-[#ff626244] bg-[#ff626210] px-3 py-2 text-[12px] text-[#ffd9d9]", children: error }),
-          /* @__PURE__ */ jsxRuntimeExports.jsxs("button", { type: "submit", disabled: !code.trim() || busy, className: "btn-primary w-full", children: [
-            busy ? /* @__PURE__ */ jsxRuntimeExports.jsx(LoaderCircle, { size: 15, className: "animate-spin" }) : /* @__PURE__ */ jsxRuntimeExports.jsx(KeyRound, { size: 15 }),
-            busy ? "Activating…" : "Activate iCode"
-          ] })
+        offline && /* @__PURE__ */ jsxRuntimeExports.jsxs("button", { type: "button", onClick: () => void refreshLicense(), disabled: checkingLicense, className: "btn-outline mt-4 w-full", children: [
+          checkingLicense ? /* @__PURE__ */ jsxRuntimeExports.jsx(LoaderCircle, { size: 15, className: "animate-spin" }) : /* @__PURE__ */ jsxRuntimeExports.jsx(RotateCcw, { size: 15 }),
+          checkingLicense ? "Checking…" : "Try again"
         ] }),
-        offline && /* @__PURE__ */ jsxRuntimeExports.jsxs(
-          "button",
-          {
-            type: "button",
-            onClick: () => void refreshLicense(),
-            disabled: checkingLicense,
-            className: "btn-outline mt-4 w-full",
-            children: [
-              checkingLicense ? /* @__PURE__ */ jsxRuntimeExports.jsx(LoaderCircle, { size: 15, className: "animate-spin" }) : /* @__PURE__ */ jsxRuntimeExports.jsx(RotateCcw, { size: 15 }),
-              checkingLicense ? "Checking…" : "Try again"
-            ]
-          }
-        ),
-        (expired || canEnterAccount) && /* @__PURE__ */ jsxRuntimeExports.jsxs(
-          "button",
-          {
-            type: "button",
-            onClick: () => void openAccessPage(),
-            className: "btn-ghost mt-2 w-full !text-[12.5px]",
-            children: [
-              "Get a Account — a plan",
-              /* @__PURE__ */ jsxRuntimeExports.jsx(ArrowRight, { size: 14 })
-            ]
-          }
-        ),
-        blocked && !offline && /* @__PURE__ */ jsxRuntimeExports.jsxs("button", { type: "button", onClick: () => void refreshLicense(), className: "btn-outline mt-4 w-full", children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx(RotateCcw, { size: 15 }),
-          "Check again"
-        ] }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { className: "mt-5 text-center text-[10.5px] text-[var(--color-faint)]", children: [
-          "iCode v",
-          window.icode.versions.app,
-          " · Licensed per device"
-        ] })
+        /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-4 text-[11px] text-[var(--color-faint)]", children: "No passcode. No OTP. Use your account and choose a plan when needed." })
       ] })
     ] })
   ] });
 }
 function ProjectPicker() {
-  const { projects, pickProject, openProject, removeProject, serverInfo } = useStore();
+  const { projects, pickProject, openProject, openDefaultWorkspace, removeProject, serverInfo } = useStore();
   return /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "relative h-full overflow-y-auto px-6 py-10", children: [
     /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "pointer-events-none absolute -top-56 left-1/2 h-[560px] w-[860px] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,#7c6cff26,transparent)] blur-2xl" }),
     /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "relative mx-auto w-full max-w-[760px]", children: [
@@ -13755,20 +13764,21 @@ function ProjectPicker() {
         /* @__PURE__ */ jsxRuntimeExports.jsx(Logo, { size: 44, className: "rounded-[14px]" }),
         /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
           /* @__PURE__ */ jsxRuntimeExports.jsx("h1", { className: "text-[22px] font-semibold tracking-tight", children: "Welcome back" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[12.5px] text-[var(--color-muted)]", children: "Choose a project to start building with iCode." })
+          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "text-[12.5px] text-[var(--color-muted)]", children: "Choose a folder project, or start a normal conversation without a folder." })
         ] })
       ] }) }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "rise mt-7 grid gap-3 sm:grid-cols-2", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsxs(
         "button",
         {
           type: "button",
           onClick: () => void pickProject(),
-          className: "rise mt-7 flex w-full items-center gap-4 rounded-2xl border border-dashed border-[#7c6cff55] bg-[#7c6cff0f] p-5 text-left transition-colors hover:border-[#7c6cff88] hover:bg-[#7c6cff18]",
+          className: "flex w-full items-center gap-4 rounded-2xl border border-dashed border-[#7c6cff55] bg-[#7c6cff0f] p-5 text-left transition-colors hover:border-[#7c6cff88] hover:bg-[#7c6cff18]",
           children: [
             /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-[linear-gradient(135deg,#8b7bff,#4f8bff)] text-white shadow-[0_10px_24px_-12px_#7c6cffcc]", children: /* @__PURE__ */ jsxRuntimeExports.jsx(FolderPlus, { size: 20 }) }),
             /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "min-w-0 flex-1", children: [
               /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "block text-[14px] font-semibold text-[var(--color-ink)]", children: "Open a folder" }),
-              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "block truncate text-[12px] text-[var(--color-muted)]", children: "Point iCode at any project on your computer" })
+              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "block truncate text-[12px] text-[var(--color-muted)]", children: "Pick a project folder on your computer" })
             ] }),
             !serverInfo.ready && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "chip", children: [
               /* @__PURE__ */ jsxRuntimeExports.jsx(LoaderCircle, { size: 11, className: "animate-spin" }),
@@ -13777,6 +13787,23 @@ function ProjectPicker() {
           ]
         }
       ),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs(
+        "button",
+        {
+          type: "button",
+          onClick: () => void openDefaultWorkspace(),
+          className: "flex w-full items-center gap-4 rounded-2xl border border-[#3a2f12] bg-[linear-gradient(180deg,#1a160d,#141311)] p-5 text-left transition-colors hover:border-[#f0b90b66] hover:bg-[#1d1810]",
+          children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-[#f0b90b1f] text-[#f0d37a]", children: /* @__PURE__ */ jsxRuntimeExports.jsx(MessageSquare, { size: 20 }) }),
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "min-w-0 flex-1", children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "block text-[14px] font-semibold text-[var(--color-ink)]", children: "Start a conversation" }),
+              /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "block truncate text-[12px] text-[var(--color-muted)]", children: "No folder needed. Chat in your iCode workspace" })
+            ] }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "chip", style: { borderColor: "#f0b90b44", color: "#f0d37a", background: "#f0b90b12" }, children: "Start" })
+          ]
+        }
+      )
+      ] }),
       /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mt-9", children: [
         /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mb-3 flex items-end justify-between", children: [
           /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { className: "text-[11.5px] font-semibold uppercase tracking-[0.14em] text-[var(--color-faint)]", children: "Recent projects" }),
@@ -13936,8 +13963,8 @@ function Settings({ onClose }) {
             message && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-2 text-[11.5px] text-[var(--color-accent-2)]", children: message }),
             error && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "mt-2 text-[11.5px] text-[var(--color-danger)]", children: error }),
             /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "mt-3 flex items-center gap-2", children: [
-              /* @__PURE__ */ jsxRuntimeExports.jsxs("button", { type: "button", onClick: () => void openAccessPage(), className: "btn-ghost !px-2 !py-1 !text-[11.5px]", children: [
-                "Get a Account",
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("button", { type: "button", onClick: () => void openAccessPage("activate"), className: "btn-ghost !px-2 !py-1 !text-[11.5px]", children: [
+                "Activate iCode",
                 /* @__PURE__ */ jsxRuntimeExports.jsx(ExternalLink, { size: 12 })
               ] }),
               /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "text-[var(--color-faint)]", children: "·" }),
