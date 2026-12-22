@@ -11,6 +11,14 @@
       modelPolicy: cfg.modelPolicy
     });
   }
+  function hashSig(s) {
+    var h = 2166136261;
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
   function readCache() {
     try { var raw = localStorage.getItem("icode_app_config"); return raw ? JSON.parse(raw) : null; }
     catch { return null; }
@@ -25,17 +33,17 @@
       window.__ICODE_APP_CONFIG__ = cfg;
       return;
     }
-    var changed = !!lastAppliedSig;
     lastAppliedSig = sig;
     window.__ICODE_APP_CONFIG__ = cfg;
     try { localStorage.setItem("icode_app_config", JSON.stringify(cfg)); } catch {}
     try { window.dispatchEvent(new CustomEvent("icode:app-config", { detail: cfg })); } catch {}
-    // Reload once so the React app re-reads config (default/display/fallback/plans).
-    var reloadKey = "icode_cfg_reloaded_" + sig.length + "_" + sig.slice(0, 40);
+    // Reload once per distinct config so the React app re-reads default/display/fallback/plans.
+    var reloadKey = "icode_cfg_reloaded_" + hashSig(sig);
     try {
       if (!sessionStorage.getItem(reloadKey)) {
         sessionStorage.setItem(reloadKey, "1");
-        if (changed || true) { location.reload(); return; }
+        location.reload();
+        return;
       }
     } catch {}
   }
