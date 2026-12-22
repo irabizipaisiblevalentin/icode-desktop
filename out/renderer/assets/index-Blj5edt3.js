@@ -7724,6 +7724,71 @@ const FREE_FALLBACKS = [
 const NVIDIA_FALLBACKS = [
   { providerID: "nvidia", modelID: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning" }
 ];
+// ── Admin-controlled runtime config (no rebuild after desktop wiring) ──
+function getAppConfig() {
+  try { return window.__ICODE_APP_CONFIG__ || JSON.parse(localStorage.getItem("icode_app_config") || "null") || null; }
+  catch { return window.__ICODE_APP_CONFIG__ || null; }
+}
+function getModelPolicy() {
+  const cfg = getAppConfig();
+  const p = cfg && cfg.modelPolicy;
+  return p && typeof p === "object" ? p : null;
+}
+function getConfiguredModels() {
+  const cfg = getAppConfig();
+  return cfg && Array.isArray(cfg.models) ? cfg.models : [];
+}
+function modelIdVariants(id) {
+  const s = String(id || "").trim();
+  const i = s.indexOf("/");
+  if (i <= 0) return [];
+  const providerID = s.slice(0, i);
+  const rest = s.slice(i + 1);
+  const out = [{ providerID, modelID: rest }];
+  if (!rest.startsWith(providerID + "/")) out.push({ providerID, modelID: s });
+  return out;
+}
+function normModelKey(providerID, modelID) {
+  const s = String(modelID || "");
+  const pref = providerID + "/";
+  return s.startsWith(pref) ? s.slice(pref.length) : s;
+}
+function sameModel(a, b) {
+  if (!a || !b) return false;
+  const pa = String(a.providerID || ""), pb = String(b.providerID || "");
+  return pa === pb && normModelKey(pa, a.modelID) === normModelKey(pb, b.modelID);
+}
+function matchesModelId(providerID, key, candidateId) {
+  const variants = modelIdVariants(candidateId);
+  return variants.some((v) => v.providerID === providerID && normModelKey(providerID, v.modelID) === normModelKey(providerID, key));
+}
+function getBigPickle() {
+  const p = getModelPolicy();
+  const v = p && modelIdVariants(p.defaultModel);
+  return (v && v[0]) || BIG_PICKLE;
+}
+function dedupModelRefs(list) {
+  const seen = new Set();
+  return list.filter((m) => {
+    const k = m.providerID + "|" + normModelKey(m.providerID, m.modelID);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+function getFallbackChain(afterModel) {
+  const p = getModelPolicy();
+  const chain = dedupModelRefs((p && Array.isArray(p.fallbackOrder) ? p.fallbackOrder : []).flatMap(modelIdVariants));
+  const def = dedupModelRefs([getBigPickle(), ...NVIDIA_FALLBACKS, ...FREE_FALLBACKS].flatMap((m) => modelIdVariants(m.providerID + "/" + m.modelID)));
+  const list = chain.length ? chain : def;
+  const idx = list.findIndex((m) => sameModel(m, afterModel));
+  return (idx >= 0 ? list.slice(idx + 1) : list).filter((m) => !sameModel(m, afterModel));
+}
+function providerHasModel(providers, candidate) {
+  const provider = (providers || []).find((item) => item.id === candidate.providerID);
+  if (!provider || !provider.models) return false;
+  return Object.keys(provider.models).some((k) => normModelKey(candidate.providerID, k) === normModelKey(candidate.providerID, candidate.modelID));
+}
 function isLimitError(text2) {
   if (!text2) return false;
   return [
@@ -7932,66 +7997,54 @@ function StoreProvider({ children }) {
   function applyProviders(list2, config) {
     const paid = canUsePaidFallback(licenseRef.current);
     const rawAll = (list2.all ?? []);
-    // Keep full list in refs for automatic fallback (paid only).
+    // Keep full engine lists in refs for automatic fallback.
     providersRef.current = rawAll;
     connectedRef.current = (list2.connected ?? []);
 
-    const appCfg = getAppConfig();
     const policy = getModelPolicy() || {};
     const configured = getConfiguredModels();
-    const displayIds = (Array.isArray(policy.displayModels) && policy.displayModels.length ? policy.displayModels : (configured.filter(m=>m.enabled!==false).map(m=>m.id))).filter(Boolean);
+    const displayIds = (Array.isArray(policy.displayModels) && policy.displayModels.length ? policy.displayModels : configured.filter((m) => m.enabled !== false).map((m) => m.id)).filter(Boolean);
     const fallbackIds = (Array.isArray(policy.fallbackOrder) && policy.fallbackOrder.length ? policy.fallbackOrder : displayIds).filter(Boolean);
-    const allowIds = new Set((paid ? displayIds.concat(fallbackIds) : displayIds).map(String));
-    const defaultModel = parseModelID(policy.defaultModel) || BIG_PICKLE;
-    const labelFor = (id) => {
-      const m = configured.find(x=>x.id===id); return m?.label || id;
-    };
+    const defaultModel = getBigPickle();
+    const visibleIds = paid ? Array.from(new Set([...displayIds, ...fallbackIds])) : [defaultModel.providerID + "/" + defaultModel.modelID];
+
+    // Map policy IDs to engine provider/model keys.
+    const wantedByProvider = new Map();
+    for (const id of visibleIds) {
+      for (const v of modelIdVariants(id)) {
+        const arr = wantedByProvider.get(v.providerID) || [];
+        if (!arr.includes(v.modelID)) arr.push(v.modelID);
+        wantedByProvider.set(v.providerID, arr);
+      }
+    }
 
     let uiProviders = rawAll.map((provider) => {
+      const wanted = wantedByProvider.get(provider.id) || [];
       const models = {};
       for (const [id, m] of Object.entries(provider.models || {})) {
-        const full = provider.id + "/" + id;
-        const full2 = id.includes("/") ? id : full;
-        const allowedByPolicy = allowIds.size ? (allowIds.has(full) || allowIds.has(full2) || (provider.id===defaultModel.providerID && id===defaultModel.modelID)) : (provider.id === BIG_PICKLE.providerID && id === BIG_PICKLE.modelID);
-        if (!paid) {
-          if (provider.id === defaultModel.providerID && id === defaultModel.modelID) models[id] = m;
-        } else if (allowedByPolicy) {
-          models[id] = m;
-        }
+        const keep = wanted.some((w) => normModelKey(provider.id, w) === normModelKey(provider.id, id));
+        if (keep) models[id] = m;
       }
       return { ...provider, models };
     }).filter((provider) => Object.keys(provider.models || {}).length > 0);
 
-    // Ensure configured models are visible even if engine hasn't listed them yet.
-    const ensureModel = (fullId, fallbackLabel) => {
-      const mm = parseModelID(fullId); if (!mm) return;
-      if (uiProviders.some((p) => p.id === mm.providerID && p.models?.[mm.modelID])) return;
-      const providerName = mm.providerID === "opencode" ? "OpenCode" : mm.providerID === "nvidia" ? "NVIDIA" : mm.providerID === "openrouter" ? "OpenRouter" : mm.providerID;
-      uiProviders.push({ id: mm.providerID, name: providerName, models: { [mm.modelID]: { id: mm.modelID, name: fallbackLabel || labelFor(fullId) } } });
+    // Ensure configured models appear even if the engine has not listed them yet.
+    const ensureModel = (id) => {
+      for (const v of modelIdVariants(id)) {
+        if (uiProviders.some((p) => p.id === v.providerID && Object.keys(p.models || {}).some((k) => normModelKey(v.providerID, k) === normModelKey(v.providerID, v.modelID)))) return;
+        const entry = configured.find((m) => m.id === id);
+        const providerName = v.providerID === "opencode" ? "OpenCode" : v.providerID === "nvidia" ? "NVIDIA" : v.providerID === "openrouter" ? "OpenRouter" : v.providerID;
+        uiProviders.push({ id: v.providerID, name: providerName, models: { [v.modelID]: { id: v.modelID, name: (entry && entry.label) || id } } });
+        return;
+      }
     };
+    ensureModel(defaultModel.providerID + "/" + defaultModel.modelID);
+    if (paid) for (const id of visibleIds) ensureModel(id);
 
-    ensureModel(defaultModel.providerID + "/" + defaultModel.modelID, "Big Pickle");
-    if (paid) {
-      for (const id of (displayIds.length ? displayIds : [defaultModel.providerID+"/"+defaultModel.modelID])) ensureModel(id, labelFor(id));
-      for (const id of fallbackIds) ensureModel(id, labelFor(id));
-    }
-
-    // In trial mode keep only default model visible.
-    if (!paid) {
-      uiProviders = uiProviders.map((p) => {
-        if (p.id !== defaultModel.providerID) return { ...p, models: {} };
-        const m = p.models?.[defaultModel.modelID];
-        return { ...p, models: m ? { [defaultModel.modelID]: m } : {} };
-      }).filter((p)=>Object.keys(p.models||{}).length>0);
-      if (!uiProviders.length) uiProviders = [{ id: defaultModel.providerID, name: "OpenCode", models: { [defaultModel.modelID]: { id: defaultModel.modelID, name: "Big Pickle" } } }];
-    }
-
-    const connectedUi = [defaultModel.providerID];
-    if (paid) { for (const p of uiProviders) connectedUi.push(p.id); }
+    const connectedUi = Array.from(new Set([defaultModel.providerID, ...(paid ? uiProviders.map((p) => p.id) : [])]));
     setProviders(uiProviders);
-    setConnected(Array.from(new Set(connectedUi)));
+    setConnected(connectedUi);
     setDefaults(list2.default ?? {});
-
     setModelState({ providerID: defaultModel.providerID, modelID: defaultModel.modelID });
   }
   function findModel(list2, providerID, modelID) {
@@ -8259,63 +8312,45 @@ function StoreProvider({ children }) {
   function considerLimitFallback(kind, payload, sessionID, assistant) {
     const text2 = kind === "text" ? typeof payload === "string" ? payload : null : typeof payload === "object" && payload.type === "retry" ? payload.message : null;
     if (!text2 || !isLimitError(text2)) return;
+    const policy = getModelPolicy();
+    if (policy && policy.autoSwitchOnLimit === false) return;
     const lastPrompt = lastPromptRef.current;
-    const active = lastPrompt?.sessionID === sessionID ? lastPrompt.model : null;
-    const activeIsBigPickle = !!(active && active.providerID === BIG_PICKLE.providerID && active.modelID === BIG_PICKLE.modelID);
-    const activeIsNano = isNvidiaNanoModel(active);
-    if (kind === "status" && sessionID && lastPrompt?.sessionID === sessionID) {
-      if (active && !activeIsBigPickle && !activeIsNano) return;
-    }
-    if (kind === "status" && !isLimitStatus(typeof payload === "string" ? null : payload)) return;
     if (!sessionID || sessionID !== sessionRef.current) return;
+    if (kind === "status" && !isLimitStatus(typeof payload === "string" ? null : payload)) return;
+    if (kind === "status" && sessionID && lastPrompt?.sessionID === sessionID && !lastPrompt.model) return;
     if (assistant) {
-      const aBig = assistant.providerID === BIG_PICKLE.providerID && assistant.modelID === BIG_PICKLE.modelID;
-      const aNano = isNvidiaNanoModel(assistant);
-      if (!aBig && !aNano) return;
+      const chainForAssistant = getFallbackChain(assistant);
+      if (!sameModel(assistant, getBigPickle()) && !isNvidiaNanoModel(assistant) && !chainForAssistant.length) return;
     }
-    const last = lastPromptRef.current;
+    const last = lastPrompt;
     if (!last || last.sessionID !== sessionID) return;
-    const lastIsBigPickle = last.model.providerID === BIG_PICKLE.providerID && last.model.modelID === BIG_PICKLE.modelID;
-    const lastIsNano = isNvidiaNanoModel(last.model);
-    if (!lastIsBigPickle && !lastIsNano) return;
+    const chain = getFallbackChain(last.model);
+    if (!sameModel(last.model, getBigPickle()) && !isNvidiaNanoModel(last.model) && !chain.length) return;
     const attempted = fallbackAttemptedRef.current;
     if (attempted === sessionID + ":router") return;
-    if (attempted === sessionID + ":nano" && !lastIsNano) return;
     const lic = licenseRef.current;
     const paid = canUsePaidFallback(lic);
-    if (paid) {
-      const policy = getModelPolicy() || {};
-      if (policy.autoSwitchOnLimit === false) return;
-      const chain = getFallbackChain(last.model);
-      let target = null;
-      for (const candidate of chain) {
-        const provider = (providersRef.current || []).find((item) => item.id === candidate.providerID);
-        if (provider?.models?.[candidate.modelID]) { target = candidate; break; }
-        if (candidate.providerID === "nvidia") {
-          const nv = pickNvidiaFallbackModel(providersRef.current, connectedRef.current);
-          if (nv) { target = nv; break; }
-        }
-        if (candidate.providerID === "openrouter") {
-          const or = pickFallbackModel(providersRef.current, connectedRef.current);
-          if (or) { target = or; break; }
-        }
+    if (!paid) { setLimitNotice({ kind: "trial" }); return; }
+    let target = null;
+    for (const candidate of chain) {
+      if (providerHasModel(providersRef.current, candidate)) { target = candidate; break; }
+    }
+    if (!target) {
+      if (sameModel(last.model, getBigPickle())) {
+        target = pickNvidiaFallbackModel(providersRef.current, connectedRef.current) || pickFallbackModel(providersRef.current, connectedRef.current);
+      } else {
+        target = pickFallbackModel(providersRef.current, connectedRef.current);
       }
-      if (!target) {
-        if (lastIsBigPickle) target = pickNvidiaFallbackModel(providersRef.current, connectedRef.current) || pickFallbackModel(providersRef.current, connectedRef.current);
-        else target = pickFallbackModel(providersRef.current, connectedRef.current);
-      }
-      if (target) {
-        const isNanoNext = isNvidiaNanoModel(target);
-        fallbackAttemptedRef.current = sessionID + (isNanoNext ? ":nano" : ":router");
-        const label = isNanoNext ? "Nemotron 3 Nano Omni" : (target.providerID === "openrouter" ? "the free models router" : (target.modelID || "fallback model"));
-        const from = lastIsNano ? "Nemotron 3 Nano Omni" : (lastIsBigPickle ? "Big Pickle" : "The selected model");
-        runFallbackModel(kind === "status", target, from + " reached its limit — switching to " + label + "…");
-        return;
-      }
-      setLimitNotice({ kind: "fallback-unavailable" });
+    }
+    if (target) {
+      const isNanoNext = isNvidiaNanoModel(target);
+      fallbackAttemptedRef.current = sessionID + (isNanoNext ? ":nano" : ":router");
+      const label = isNanoNext ? "Nemotron 3 Nano Omni" : (target.providerID === "openrouter" ? "the free models router" : (target.modelID || "fallback model"));
+      const from = isNvidiaNanoModel(last.model) ? "Nemotron 3 Nano Omni" : (sameModel(last.model, getBigPickle()) ? "Big Pickle" : "The selected model");
+      runFallbackModel(kind === "status", target, from + " reached its limit — switching to " + label + "…");
       return;
     }
-    setLimitNotice({ kind: "trial" });
+    setLimitNotice({ kind: "fallback-unavailable" });
   }
   function handleEvent(event) {
     const properties = event.properties ?? {};

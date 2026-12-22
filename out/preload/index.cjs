@@ -37,7 +37,12 @@ const api = {
     entitlement: () => electron.ipcRenderer.invoke("billing:entitlement")
   },
   appConfig: {
-    get: () => electron.ipcRenderer.invoke("app:config")
+    get: () => electron.ipcRenderer.invoke("app:config"),
+    onChange: (listener) => {
+      const handler = (_event, cfg) => { try { listener(cfg); } catch {} };
+      electron.ipcRenderer.on("icode:app-config", handler);
+      return () => electron.ipcRenderer.removeListener("icode:app-config", handler);
+    }
   },
   fallback: {
     status: () => electron.ipcRenderer.invoke("fallback:status")

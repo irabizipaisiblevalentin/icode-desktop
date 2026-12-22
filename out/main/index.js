@@ -919,6 +919,21 @@ function registerIpc(getWindow) {
   ipcMain.handle("account:me", () => accountMe());
   ipcMain.handle("billing:plans", () => billingPlans());
   ipcMain.handle("app:config", async () => await fetchDesktopConfig());
+  let lastConfigSig = "";
+  async function pollDesktopConfig() {
+    const cfg = await fetchDesktopConfig();
+    if (!cfg) return;
+    const sig = JSON.stringify(cfg);
+    if (sig !== lastConfigSig) {
+      lastConfigSig = sig;
+      const window = getWindow();
+      if (window && !window.isDestroyed()) {
+        try { window.webContents.send("icode:app-config", cfg); } catch {}
+      }
+    }
+  }
+  setInterval(pollDesktopConfig, 30_000);
+  void pollDesktopConfig();
   ipcMain.handle("billing:start", (_event, input) => billingStart(input));
   ipcMain.handle("billing:status", (_event, paymentId) => billingStatus(paymentId));
   ipcMain.handle("billing:entitlement", () => billingEntitlement());

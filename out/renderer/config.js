@@ -1,26 +1,46 @@
 (function () {
   var base = (window.__ICODE_CONTROL_URL__ || "https://icode-s05p.onrender.com").replace(/\/+$/, "");
   window.__ICODE_CONTROL_URL__ = base;
-  function apply(cfg){
-    if (!cfg || !cfg.ok) return;
-    var prev = null;
-    try { prev = localStorage.getItem("icode_app_config"); } catch {}
-    var next = JSON.stringify(cfg);
-    window.__ICODE_APP_CONFIG__ = cfg;
-    try { localStorage.setItem("icode_app_config", next); } catch {}
-    try { window.dispatchEvent(new CustomEvent("icode:app-config", { detail: cfg })); } catch {}
-    // First-time or changed config: reload once so the bundled app picks it up.
-    if (prev !== next) {
-      var flag = sessionStorage.getItem("icode_cfg_reload");
-      var sig = String((cfg.updatedAt || "") + "|" + ((cfg.modelPolicy && cfg.modelPolicy.defaultModel) || ""));
-      if (flag !== sig) {
-        try { sessionStorage.setItem("icode_cfg_reload", sig); } catch {}
-        // Avoid loop: only reload if we had no config or policy changed.
-        if (!prev) { location.reload(); return; }
-      }
-    }
+
+  function signature(cfg) {
+    if (!cfg || !cfg.ok) return "";
+    return JSON.stringify({
+      plans: cfg.plans,
+      paymentMethods: cfg.paymentMethods,
+      models: cfg.models,
+      modelPolicy: cfg.modelPolicy
+    });
   }
-  function load(){
+  function readCache() {
+    try { var raw = localStorage.getItem("icode_app_config"); return raw ? JSON.parse(raw) : null; }
+    catch { return null; }
+  }
+  var bootSig = signature(readCache());
+  var lastAppliedSig = bootSig;
+
+  function apply(cfg) {
+    if (!cfg || !cfg.ok) return;
+    var sig = signature(cfg);
+    if (!sig || sig === lastAppliedSig) {
+      window.__ICODE_APP_CONFIG__ = cfg;
+      return;
+    }
+    var changed = !!lastAppliedSig;
+    lastAppliedSig = sig;
+    window.__ICODE_APP_CONFIG__ = cfg;
+    try { localStorage.setItem("icode_app_config", JSON.stringify(cfg)); } catch {}
+    try { window.dispatchEvent(new CustomEvent("icode:app-config", { detail: cfg })); } catch {}
+    // Reload once so the React app re-reads config (default/display/fallback/plans).
+    var reloadKey = "icode_cfg_reloaded_" + sig.length + "_" + sig.slice(0, 40);
+    try {
+      if (!sessionStorage.getItem(reloadKey)) {
+        sessionStorage.setItem(reloadKey, "1");
+        if (changed || true) { location.reload(); return; }
+      }
+    } catch {}
+  }
+
+  function loadFromFetch() {
     try {
       fetch(base + "/v1/app-config", { headers: { "accept": "application/json" }, cache: "no-store" })
         .then(function (r) { return r.ok ? r.json() : null; })
@@ -28,11 +48,26 @@
         .catch(function () {});
     } catch {}
   }
+  function loadFromMain() {
+    try {
+      if (window.icode && window.icode.appConfig) {
+        window.icode.appConfig.get().then(apply).catch(function () {});
+        window.icode.appConfig.onChange(apply);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
   try {
-    var cached = localStorage.getItem("icode_app_config");
-    if (cached && !window.__ICODE_APP_CONFIG__) window.__ICODE_APP_CONFIG__ = JSON.parse(cached);
+    var cached = readCache();
+    if (cached && !window.__ICODE_APP_CONFIG__) window.__ICODE_APP_CONFIG__ = cached;
   } catch {}
-  load();
-  setInterval(load, 60000);
-  document.addEventListener("visibilitychange", function(){ if (!document.hidden) load(); });
+
+  if (!loadFromMain()) {
+    loadFromFetch();
+    setInterval(loadFromFetch, 30_000);
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) loadFromFetch(); });
+  }
+  window.addEventListener("icode:app-config", function (e) { if (e.detail) apply(e.detail); });
 })();
