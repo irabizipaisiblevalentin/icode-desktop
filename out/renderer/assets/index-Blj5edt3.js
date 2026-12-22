@@ -7936,57 +7936,63 @@ function StoreProvider({ children }) {
     providersRef.current = rawAll;
     connectedRef.current = (list2.connected ?? []);
 
-    // UI: Trial/free => Big Pickle only. Paid/activated => Big Pickle + NVIDIA + OpenRouter free router (only real models).
+    const appCfg = getAppConfig();
+    const policy = getModelPolicy() || {};
+    const configured = getConfiguredModels();
+    const displayIds = (Array.isArray(policy.displayModels) && policy.displayModels.length ? policy.displayModels : (configured.filter(m=>m.enabled!==false).map(m=>m.id))).filter(Boolean);
+    const fallbackIds = (Array.isArray(policy.fallbackOrder) && policy.fallbackOrder.length ? policy.fallbackOrder : displayIds).filter(Boolean);
+    const allowIds = new Set((paid ? displayIds.concat(fallbackIds) : displayIds).map(String));
+    const defaultModel = parseModelID(policy.defaultModel) || BIG_PICKLE;
+    const labelFor = (id) => {
+      const m = configured.find(x=>x.id===id); return m?.label || id;
+    };
+
     let uiProviders = rawAll.map((provider) => {
-      if (provider.id === "opencode") {
-        const models = {};
-        for (const [id, m] of Object.entries(provider.models || {})) {
-          if (id === BIG_PICKLE.modelID) models[id] = m;
+      const models = {};
+      for (const [id, m] of Object.entries(provider.models || {})) {
+        const full = provider.id + "/" + id;
+        const full2 = id.includes("/") ? id : full;
+        const allowedByPolicy = allowIds.size ? (allowIds.has(full) || allowIds.has(full2) || (provider.id===defaultModel.providerID && id===defaultModel.modelID)) : (provider.id === BIG_PICKLE.providerID && id === BIG_PICKLE.modelID);
+        if (!paid) {
+          if (provider.id === defaultModel.providerID && id === defaultModel.modelID) models[id] = m;
+        } else if (allowedByPolicy) {
+          models[id] = m;
         }
-        return { ...provider, models };
       }
-      if (!paid) return { ...provider, models: {} };
-      if (provider.id === "openrouter") {
-        const allowed = new Set(["openrouter/free", "openrouter/auto"]);
-        const models = Object.fromEntries(Object.entries(provider.models || {}).filter(([id]) => allowed.has(id)));
-        return { ...provider, models };
-      }
-      if (provider.id === "nvidia") {
-        // Only expose Nemotron 3 Nano Omni (per product policy).
-        const models = {};
-        for (const [id, m] of Object.entries(provider.models || {})) {
-          if (/nemotron-3-nano-omni/i.test(id)) models[id] = m;
-        }
-        if (Object.keys(models).length === 0) {
-          for (const c of NVIDIA_FALLBACKS) models[c.modelID] = { id: c.modelID, name: "Nemotron 3 Nano Omni" };
-        }
-        return { ...provider, models };
-      }
-      return { ...provider, models: {} };
+      return { ...provider, models };
     }).filter((provider) => Object.keys(provider.models || {}).length > 0);
 
-    if (!uiProviders.some((p) => p.id === BIG_PICKLE.providerID && p.models?.[BIG_PICKLE.modelID])) {
-      uiProviders = [{ id: BIG_PICKLE.providerID, name: "OpenCode", models: { [BIG_PICKLE.modelID]: { id: BIG_PICKLE.modelID, name: "Big Pickle" } } }, ...uiProviders];
-    }
+    // Ensure configured models are visible even if engine hasn't listed them yet.
+    const ensureModel = (fullId, fallbackLabel) => {
+      const mm = parseModelID(fullId); if (!mm) return;
+      if (uiProviders.some((p) => p.id === mm.providerID && p.models?.[mm.modelID])) return;
+      const providerName = mm.providerID === "opencode" ? "OpenCode" : mm.providerID === "nvidia" ? "NVIDIA" : mm.providerID === "openrouter" ? "OpenRouter" : mm.providerID;
+      uiProviders.push({ id: mm.providerID, name: providerName, models: { [mm.modelID]: { id: mm.modelID, name: fallbackLabel || labelFor(fullId) } } });
+    };
 
-    // Ensure paid users still see fallback providers even if engine didn't list them (labels only; selection may fail if unconfigured)
+    ensureModel(defaultModel.providerID + "/" + defaultModel.modelID, "Big Pickle");
     if (paid) {
-      if (!uiProviders.some((p) => p.id === "nvidia")) {
-        uiProviders.push({ id: "nvidia", name: "NVIDIA", models: Object.fromEntries(NVIDIA_FALLBACKS.map((m) => [m.modelID, { id: m.modelID, name: "Nemotron 3 Nano Omni" }])) });
-      }
-      if (!uiProviders.some((p) => p.id === "openrouter")) {
-        uiProviders.push({ id: "openrouter", name: "OpenRouter (auto fallback)", models: { "openrouter/free": { id: "openrouter/free", name: "Free models router" } } });
-      }
+      for (const id of (displayIds.length ? displayIds : [defaultModel.providerID+"/"+defaultModel.modelID])) ensureModel(id, labelFor(id));
+      for (const id of fallbackIds) ensureModel(id, labelFor(id));
     }
 
-    const connectedUi = [BIG_PICKLE.providerID];
+    // In trial mode keep only default model visible.
+    if (!paid) {
+      uiProviders = uiProviders.map((p) => {
+        if (p.id !== defaultModel.providerID) return { ...p, models: {} };
+        const m = p.models?.[defaultModel.modelID];
+        return { ...p, models: m ? { [defaultModel.modelID]: m } : {} };
+      }).filter((p)=>Object.keys(p.models||{}).length>0);
+      if (!uiProviders.length) uiProviders = [{ id: defaultModel.providerID, name: "OpenCode", models: { [defaultModel.modelID]: { id: defaultModel.modelID, name: "Big Pickle" } } }];
+    }
+
+    const connectedUi = [defaultModel.providerID];
     if (paid) { for (const p of uiProviders) connectedUi.push(p.id); }
     setProviders(uiProviders);
     setConnected(Array.from(new Set(connectedUi)));
     setDefaults(list2.default ?? {});
 
-    // Always default to Big Pickle.
-    setModelState({ providerID: BIG_PICKLE.providerID, modelID: BIG_PICKLE.modelID });
+    setModelState({ providerID: defaultModel.providerID, modelID: defaultModel.modelID });
   }
   function findModel(list2, providerID, modelID) {
     return list2.some((provider) => provider.id === providerID && provider.models[modelID]);
@@ -8278,18 +8284,32 @@ function StoreProvider({ children }) {
     const lic = licenseRef.current;
     const paid = canUsePaidFallback(lic);
     if (paid) {
-      if (lastIsBigPickle) {
-        const nvidiaTarget = pickNvidiaFallbackModel(providersRef.current, connectedRef.current);
-        if (nvidiaTarget) {
-          fallbackAttemptedRef.current = sessionID + ":nano";
-          runFallbackModel(kind === "status", nvidiaTarget, "Big Pickle reached its limit — switching to Nemotron 3 Nano Omni…");
-          return;
+      const policy = getModelPolicy() || {};
+      if (policy.autoSwitchOnLimit === false) return;
+      const chain = getFallbackChain(last.model);
+      let target = null;
+      for (const candidate of chain) {
+        const provider = (providersRef.current || []).find((item) => item.id === candidate.providerID);
+        if (provider?.models?.[candidate.modelID]) { target = candidate; break; }
+        if (candidate.providerID === "nvidia") {
+          const nv = pickNvidiaFallbackModel(providersRef.current, connectedRef.current);
+          if (nv) { target = nv; break; }
+        }
+        if (candidate.providerID === "openrouter") {
+          const or = pickFallbackModel(providersRef.current, connectedRef.current);
+          if (or) { target = or; break; }
         }
       }
-      const target = pickFallbackModel(providersRef.current, connectedRef.current);
+      if (!target) {
+        if (lastIsBigPickle) target = pickNvidiaFallbackModel(providersRef.current, connectedRef.current) || pickFallbackModel(providersRef.current, connectedRef.current);
+        else target = pickFallbackModel(providersRef.current, connectedRef.current);
+      }
       if (target) {
-        fallbackAttemptedRef.current = sessionID + ":router";
-        runFallbackModel(kind === "status", target, lastIsNano ? "Nemotron 3 Nano Omni reached its limit — switching to the free models router…" : "Big Pickle reached its limit — switching to the free models router…");
+        const isNanoNext = isNvidiaNanoModel(target);
+        fallbackAttemptedRef.current = sessionID + (isNanoNext ? ":nano" : ":router");
+        const label = isNanoNext ? "Nemotron 3 Nano Omni" : (target.providerID === "openrouter" ? "the free models router" : (target.modelID || "fallback model"));
+        const from = lastIsNano ? "Nemotron 3 Nano Omni" : (lastIsBigPickle ? "Big Pickle" : "The selected model");
+        runFallbackModel(kind === "status", target, from + " reached its limit — switching to " + label + "…");
         return;
       }
       setLimitNotice({ kind: "fallback-unavailable" });
