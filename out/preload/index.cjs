@@ -36,6 +36,9 @@ const api = {
     status: (paymentId) => electron.ipcRenderer.invoke("billing:status", paymentId),
     entitlement: () => electron.ipcRenderer.invoke("billing:entitlement")
   },
+  appConfig: {
+    get: () => electron.ipcRenderer.invoke("app:config")
+  },
   fallback: {
     status: () => electron.ipcRenderer.invoke("fallback:status")
   },

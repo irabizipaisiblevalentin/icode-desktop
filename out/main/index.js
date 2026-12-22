@@ -400,6 +400,16 @@ async function readLoop(signal, directory, emit) {
   }
 }
 const CONTROL_URL = process.env.ICODE_CONTROL_URL || "https://icode-s05p.onrender.com";
+async function fetchDesktopConfig() {
+  try {
+    const response = await fetch(`${CONTROL_URL}/v1/app-config`, { signal: AbortSignal.timeout(10000) });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data && data.ok ? data : null;
+  } catch {
+    return null;
+  }
+}
 function stateDir() {
   if (process.platform === "win32") {
     return join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "icode");
@@ -908,6 +918,7 @@ function registerIpc(getWindow) {
   ipcMain.handle("account:logout", () => accountLogout());
   ipcMain.handle("account:me", () => accountMe());
   ipcMain.handle("billing:plans", () => billingPlans());
+  ipcMain.handle("app:config", async () => await fetchDesktopConfig());
   ipcMain.handle("billing:start", (_event, input) => billingStart(input));
   ipcMain.handle("billing:status", (_event, paymentId) => billingStatus(paymentId));
   ipcMain.handle("billing:entitlement", () => billingEntitlement());
