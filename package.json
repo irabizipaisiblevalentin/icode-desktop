@@ -51,7 +51,26 @@
       "allowToChangeInstallationDirectory": true,
       "artifactName": "iCode-${version}-win32-${arch}-setup.${ext}"
     },
-    "electronVersion": "42.3.3"
+    "electronVersion": "42.3.3",
+    "linux": {
+      "target": [
+        {
+          "target": "deb",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "category": "Development",
+      "artifactName": "icode-${version}-${arch}.${ext}"
+    }
   },
   "devDependencies": {
     "electron-builder": "24.13.3"
